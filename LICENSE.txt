@@ -1,0 +1,4 @@
+This repository contains a code summary and documentation for a proprietary project.
+The actual source code is private and owned by the client.
+
+This showcase is for portfolio purposes only.

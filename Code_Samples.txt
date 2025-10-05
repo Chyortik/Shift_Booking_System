@@ -1,0 +1,4388 @@
+# bot/handlers/admin.py
+from datetime import datetime, timedelta
+import os
+import csv
+import logging
+from io import StringIO
+from dotenv import load_dotenv
+from aiogram import Router, types, F
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+
+from bot.keyboards.admin import (
+    get_admin_menu,
+    get_shift_list_keyboard,
+    get_shift_actions_keyboard,
+    get_admin_settings_menu,
+    get_queue_management_keyboard,
+    get_confirmation_keyboard,
+    get_queue_view_keyboard
+)
+from bot.states.user import AdminStates, FeedbackStates
+from database.models import User, Shift, Booking, Queue, ShiftFile, Feedback, Rating
+from database.db_session import SessionLocal
+from bot.services.utils import validate_full_name
+
+logger = logging.getLogger(__name__)
+load_dotenv()
+router = Router()
+
+ADMIN_IDS = [int(id) for id in os.getenv('ADMIN_IDS', '').split(',') if id.strip()]
+
+# Глобальная переменная для хранения ключа
+admin_key = None
+
+
+def is_admin(telegram_id: int | str | None) -> bool:
+    """Проверяет, является ли пользователь администратором"""
+    # print(f"🔍 DEBUG is_admin: telegram_id={telegram_id}, type={type(telegram_id)}")
+    # print(f"🔍 DEBUG ADMIN_IDS={ADMIN_IDS}")
+
+    if telegram_id is None:
+        # print("❌ DEBUG: telegram_id is None")
+        return False
+    try:
+        telegram_id_int = int(telegram_id)
+        result = telegram_id_int in ADMIN_IDS
+        # print(f"🔍 DEBUG: {telegram_id_int} in ADMIN_IDS = {result}")
+        return result
+    except (ValueError, TypeError) as e:
+        # print(f"❌ DEBUG: Error converting telegram_id: {e}")
+        return False
+
+
+# ===== ОСНОВНЫЕ КОМАНДЫ АДМИН-ПАНЕЛИ =====
+
+@router.message(Command("admin"))
+async def cmd_admin(message: types.Message):
+    """Команда для доступа к админ-панели"""
+    if not is_admin(message.from_user.id):
+        await message.answer("У вас нет прав администратора.")
+        return
+
+    await message.answer(
+        "Админ-панель:",
+        reply_markup=get_admin_menu()
+    )
+
+
+@router.callback_query(F.data == "admin_menu")
+async def admin_menu(callback: types.CallbackQuery):
+    """Возврат в админ-меню"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("У вас нет прав администратора.", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        "Админ-панель:",
+        reply_markup=get_admin_menu()
+    )
+    await callback.answer()
+
+
+# @router.message(Command("generate_key"))
+# async def cmd_generate_key(message: types.Message):
+#     """Генерация одноразового ключа для веб-панели"""
+#     if not is_admin(message.from_user.id):
+#         await message.answer("❌ Только администратор может генерировать ключ.")
+#         return
+#     global admin_key
+#     admin_key = str(uuid.uuid4())
+#     await message.answer(f"🔑 Ваш ключ для веб-панели:\n\n{admin_key}\n\n⚠️ Сохраните его — он действителен до перезапуска бота.")
+
+
+# @router.message(Command("show_key"))
+# async def cmd_show_key(message: types.Message):
+#     """Показать текущий ключ"""
+#     if not is_admin(message.from_user.id):
+#         await message.answer("❌ Только администратор может просматривать ключ.")
+#         return
+#     global admin_key
+#     if not admin_key:
+#         await message.answer("❌ Ключ не сгенерирован. Используйте /generate_key")
+#         return
+#     await message.answer(f"🔑 Текущий ключ:\n\n{admin_key}")
+
+# ===== УПРАВЛЕНИЕ СМЕНАМИ =====
+
+@router.callback_query(F.data == "admin_add_shift")
+async def admin_add_shift(callback: types.CallbackQuery, state: FSMContext):
+    """Начало добавления новой смены"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("У вас нет прав администратора.", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        "📅 Введите дату смены (в формате ГГГГ-ММ-ДД):",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+        ])
+    )
+    await state.set_state(AdminStates.waiting_for_date)
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_for_date)
+async def admin_process_date(message: types.Message, state: FSMContext):
+    """Обработка введенной даты — с проверкой наличия такой даты в базе"""
+    date_str = message.text.strip()
+
+    try:
+        datetime.strptime(date_str, '%Y-%m-%d')
+    except ValueError:
+        await message.answer(
+            "❌ Неверный формат даты. Пожалуйста, введите дату в формате ГГГГ-ММ-ДД:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Отмена", callback_data="admin_menu")]
+            ])
+        )
+        return
+
+    session = SessionLocal()
+    try:
+        shifts_on_date = session.query(Shift).filter(Shift.date == date_str).all()
+        existing_types = {s.shift_type for s in shifts_on_date}
+
+        await state.update_data(date=date_str)
+
+        if not shifts_on_date:
+            caption = "На эту дату ещё нет смен. Вы можете добавить:"
+        else:
+            parts = []
+            if 'day' in existing_types:
+                parts.append("дневную")
+            if 'night' in existing_types:
+                parts.append("ночную")
+            caption = f"⚠️ Эта дата уже имеется в базе.\n\nМожно добавить новую или отредактировать имеющуюся."
+
+        buttons = []
+        if 'day' not in existing_types:
+            buttons.append(InlineKeyboardButton(text="☀️ Добавить день", callback_data="admin_add_shift_day"))
+        if 'night' not in existing_types:
+            buttons.append(InlineKeyboardButton(text="🌙 Добавить ночь", callback_data="admin_add_shift_night"))
+
+        kb = []
+        if buttons:
+            kb.append(buttons)
+        kb.append([InlineKeyboardButton(text="➕ Другая дата", callback_data="admin_add_shift")])
+        kb.append([InlineKeyboardButton(text="📋 Редактировать", callback_data="admin_edit_shift")])
+        kb.append([InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")])
+
+        await message.answer(
+            f"{caption}\n\nВыберите тип смены для добавления:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=kb)
+        )
+        await state.set_state(AdminStates.waiting_for_shift_type)
+
+    except Exception as e:
+        logger.error(f"Ошибка при проверке существования смен: {e}")
+        await message.answer("❌ Произошла ошибка при проверке даты.")
+    finally:
+        session.close()
+
+
+@router.callback_query(AdminStates.waiting_for_shift_type, F.data.startswith("admin_add_shift_"))
+async def admin_process_shift_type(callback: types.CallbackQuery, state: FSMContext):
+    """Обработка выбранного типа смены + проверка на существование"""
+    shift_type = "day" if callback.data == "admin_add_shift_day" else "night"
+    user_data = await state.get_data()
+    date_str = user_data['date']
+
+    session = SessionLocal()
+    try:
+        existing_shift = session.query(Shift).filter(
+            Shift.date == date_str,
+            Shift.shift_type == shift_type
+        ).first()
+
+        if existing_shift:
+            await callback.message.edit_text(
+                f"⚠️ Смена на {date_str} ({'день' if shift_type == 'day' else 'ночь'}) уже существует.\n\n"
+                "Используйте редактирование, чтобы изменить количество мест.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="✏️ Редактировать",
+                                          callback_data=f"admin_edit_shift_{existing_shift.id}")],
+                    [InlineKeyboardButton(text="➕ Добавить другую", callback_data="admin_add_shift")],
+                    [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+                ])
+            )
+            await state.clear()
+            await callback.answer()
+            return
+
+        await state.update_data(shift_type=shift_type)
+        await callback.message.edit_text("🔢 Введите максимальное количество мест:")
+        await state.set_state(AdminStates.waiting_for_max_slots)
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.message(AdminStates.waiting_for_max_slots)
+async def admin_process_max_slots(message: types.Message, state: FSMContext):
+    """Обработка введенного количества мест"""
+    try:
+        max_slots = int(message.text.strip())
+        if max_slots <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer(
+            "❌ Неверный формат. Пожалуйста, введите положительное число:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Отмена", callback_data="admin_menu")]
+            ])
+        )
+        return
+
+    await state.update_data(max_slots=max_slots)
+    await message.answer("🏭 Введите название цеха:")
+    await state.set_state(AdminStates.waiting_for_workshop)
+
+
+@router.message(AdminStates.waiting_for_workshop)
+async def admin_process_workshop(message: types.Message, state: FSMContext):
+    """Обработка введенного названия цеха"""
+    workshop = message.text.strip()
+    await state.update_data(workshop=workshop)
+    await message.answer("👨‍💼 Введите ФИО сменного руководителя:")
+    await state.set_state(AdminStates.waiting_for_supervisor)
+
+
+@router.message(AdminStates.waiting_for_supervisor)
+async def admin_process_supervisor(message: types.Message, state: FSMContext):
+    """Обработка введенного ФИО руководителя и сохранение смены"""
+    supervisor = message.text.strip()
+
+    if not validate_full_name(supervisor):
+        await message.answer(
+            "❌ ФИО должно быть в формате: Фамилия И.И. (например: Петров С.В.)\n\n"
+            "Введите корректные ФИО:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Отмена", callback_data="admin_menu")]
+            ])
+        )
+        return
+
+    await state.update_data(supervisor=supervisor)
+    user_data = await state.get_data()
+
+    session = SessionLocal()
+    try:
+        # Преобразуем строку даты в объект date
+        from datetime import date
+        shift_date = datetime.strptime(user_data['date'], '%Y-%m-%d').date()
+
+        shift = Shift(
+            date=shift_date,  # Используем объект date вместо строки
+            shift_type=user_data['shift_type'],
+            max_slots=user_data['max_slots'],
+            available_slots=user_data['max_slots'],
+            workshop=user_data['workshop'],
+            supervisor=supervisor
+        )
+        session.add(shift)
+        session.commit()
+
+        await state.clear()
+        await message.answer(
+            f"✅ Смена на {user_data['date']} ({'день' if user_data['shift_type'] == 'day' else 'ночь'}) успешно добавлена!",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="➕ Добавить ещё", callback_data="admin_add_shift")],
+                [InlineKeyboardButton(text="📋 Редактировать", callback_data="admin_edit_shift")],
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+            ])
+        )
+    except ValueError as e:
+        await message.answer("❌ Ошибка формата даты при сохранении.")
+        logger.error(f"Ошибка формата даты: {e}")
+    except Exception as e:
+        session.rollback()
+        logger.error(f"Ошибка при добавлении смены: {e}")
+        await message.answer("❌ Ошибка при сохранении смены.")
+    finally:
+        session.close()
+
+
+# ===== РЕДАКТИРОВАНИЕ СМЕН =====
+
+@router.callback_query(F.data == "admin_edit_shift")
+async def admin_edit_shift(callback: types.CallbackQuery):
+    """Показать список смен для редактирования"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("У вас нет прав администратора.", show_alert=True)
+        return
+
+    session = SessionLocal()
+    try:
+        shifts = session.query(Shift).order_by(Shift.date, Shift.shift_type).all()
+
+        if not shifts:
+            await callback.message.edit_text(
+                "Нет доступных смен для редактирования.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="➕ Добавить смену", callback_data="admin_add_shift")],
+                    [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+                ])
+            )
+        else:
+            await callback.message.edit_text(
+                "Выберите смену для редактирования:",
+                reply_markup=get_shift_list_keyboard(shifts)
+            )
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data.startswith("admin_shifts_page_"))
+async def admin_shifts_page(callback: types.CallbackQuery):
+    """Пагинация списка смен"""
+    page = int(callback.data.split("_")[-1])
+
+    session = SessionLocal()
+    try:
+        shifts = session.query(Shift).order_by(Shift.date, Shift.shift_type).all()
+        await callback.message.edit_text(
+            "Выберите смену для редактирования:",
+            reply_markup=get_shift_list_keyboard(shifts, page)
+        )
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data.startswith("admin_shift_"))
+async def admin_shift_actions(callback: types.CallbackQuery):
+    """Показать действий для выбранной смены"""
+    shift_id = int(callback.data.split("_")[-1])
+    await callback.message.edit_text(
+        "⚙️ Выберите действие:",
+        reply_markup=get_shift_actions_keyboard(shift_id)
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin_edit_shift_"))
+async def admin_edit_shift_details(callback: types.CallbackQuery, state: FSMContext):
+    """Начало редактирования смены"""
+    shift_id = int(callback.data.split("_")[-1])
+
+    session = SessionLocal()
+    try:
+        shift = session.query(Shift).filter(Shift.id == shift_id).first()
+
+        if not shift:
+            await callback.answer("Смена не найдена", show_alert=True)
+            return
+
+        await state.update_data(shift_id=shift_id)
+        await callback.message.edit_text(
+            f"Редактирование смены:\n\n"
+            f"Дата: {shift.date}\n"
+            f"Смена: {'День' if shift.shift_type == 'day' else 'Ночь'}\n"
+            f"Текущее количество мест: {shift.available_slots}/{shift.max_slots}\n"
+            f"Цех: {shift.workshop}\n"
+            f"Руководитель: {shift.supervisor}\n\n"
+            "Введите новое количество мест:",
+        )
+        await state.set_state(AdminStates.waiting_for_bulk_max_slots)
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.message(AdminStates.waiting_for_bulk_max_slots)
+async def admin_process_edit_max_slots(message: types.Message, state: FSMContext):
+    """Обработка нового количества мест при редактировании"""
+    try:
+        max_slots = int(message.text.strip())
+        if max_slots <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer(
+            "❌ Неверный формат данных. Пожалуйста, введите положительное число:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Отмена", callback_data="admin_menu")]
+            ])
+        )
+        return
+
+    user_data = await state.get_data()
+    shift_id = user_data['shift_id']
+
+    session = SessionLocal()
+    try:
+        shift = session.query(Shift).filter(Shift.id == shift_id).first()
+
+        if not shift:
+            await message.answer("Смена не найдена.")
+            return
+
+        shift.max_slots = max_slots
+        if shift.available_slots > max_slots:
+            shift.available_slots = max_slots
+
+        session.commit()
+        await state.clear()
+
+        await message.answer(
+            "✅ Количество мест успешно обновлено!",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✏️ Редактировать еще", callback_data="admin_edit_shift")],
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+            ])
+        )
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data.startswith("admin_delete_shift_"))
+async def admin_delete_shift(callback: types.CallbackQuery):
+    """Удаление смены"""
+    shift_id = int(callback.data.split("_")[-1])
+
+    session = SessionLocal()
+    try:
+        shift = session.query(Shift).filter(Shift.id == shift_id).first()
+
+        if not shift:
+            await callback.answer("Смена не найдена", show_alert=True)
+            return
+
+        session.delete(shift)
+        session.commit()
+
+        await callback.message.edit_text(
+            "✅ Смена успешно удалена!",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✏️ Редактировать еще", callback_data="admin_edit_shift")],
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+            ])
+        )
+        await callback.answer()
+    finally:
+        session.close()
+
+
+# ===== УПРАВЛЕНИЕ ОЧЕРЕДЬЮ =====
+
+@router.callback_query(F.data == "admin_queue_management")
+async def admin_queue_management(callback: types.CallbackQuery):
+    """Показать меню управления очередью"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("У вас нет прав администратора.", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        "Управление очередью:",
+        reply_markup=get_queue_management_keyboard()
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_view_queue")
+async def admin_view_queue(callback: types.CallbackQuery):
+    """Показать текущую очередь как текстовый список"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("❌ У вас нет прав администратора.", show_alert=True)
+        return
+
+    session = SessionLocal()
+    try:
+        queue_items = session.query(Queue).join(Shift).order_by(Shift.date, Shift.shift_type).all()
+
+        if not queue_items:
+            text = "📋 Очередь пуста."
+        else:
+            text = "📋 Текущая очередь:\n\n"
+            grouped = {}
+            for item in queue_items:
+                key = (item.shift.date, item.shift.shift_type)
+                if key not in grouped:
+                    grouped[key] = []
+                grouped[key].append(f"{item.user.full_name} (поз. {item.position})")
+
+            for (date, shift_type), users in grouped.items():
+                shift_type_str = "День" if shift_type == "day" else "Ночь"
+                text += f"• {date} ({shift_type_str}):\n"
+                for user_line in users:
+                    text += f"  └ {user_line}\n"
+                text += "\n"
+
+        kb = get_queue_view_keyboard()
+
+        await callback.message.edit_text(text=text, reply_markup=kb)
+        await callback.answer()
+    except Exception as e:
+        logger.error(f"Ошибка при просмотре очереди: {e}")
+        await callback.message.edit_text(
+            "❌ Ошибка при загрузке очереди.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_queue_management")]
+            ])
+        )
+        await callback.answer()
+    finally:
+        session.close()
+
+
+# ===== НАСТРОЙКИ =====
+
+@router.callback_query(F.data == "admin_settings")
+async def admin_settings(callback: types.CallbackQuery):
+    """Показать меню настроек"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("У вас нет прав администратора.", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        "Настройки:",
+        reply_markup=get_admin_settings_menu()
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "admin_set_reminder_hours")
+async def admin_set_reminder_hours(callback: types.CallbackQuery, state: FSMContext):
+    """Изменение времени напоминания"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("У вас нет прав администратора.", show_alert=True)
+        return
+
+    await callback.message.edit_text("Введите время напоминания в часах (по умолчанию 24):")
+    await state.set_state(AdminStates.waiting_for_reminder_hours)
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_for_reminder_hours)
+async def admin_process_reminder_hours(message: types.Message, state: FSMContext):
+    """Обработка нового времени напоминания"""
+    try:
+        hours = int(message.text.strip())
+        if hours < 1:
+            raise ValueError
+    except ValueError:
+        await message.answer(
+            "❌ Неверное значение. Пожалуйста, введите положительное число:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Отмена", callback_data="admin_menu")]
+            ])
+        )
+        return
+
+    await state.clear()
+    await message.answer(
+        f"✅ Время напоминания установлено: {hours} часов",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_settings")]
+        ])
+    )
+
+
+@router.callback_query(F.data == "admin_set_min_cancel_hours")
+async def admin_set_min_cancel_hours(callback: types.CallbackQuery, state: FSMContext):
+    """Изменение минимального времени до отмены"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("У вас нет прав администратора.", show_alert=True)
+        return
+
+    await callback.message.edit_text("Введите минимальное время до отмены в часах (по умолчанию 24):")
+    await state.set_state(AdminStates.waiting_for_min_cancel_hours)
+    await callback.answer()
+
+
+@router.message(AdminStates.waiting_for_min_cancel_hours)
+async def admin_process_min_cancel_hours(message: types.Message, state: FSMContext):
+    """Обработка нового минимального времени до отмены"""
+    try:
+        hours = int(message.text.strip())
+        if hours < 1:
+            raise ValueError
+    except ValueError:
+        await message.answer(
+            "❌ Неверный формат данных. Пожалуйста, введите положительное число:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Отмена", callback_data="admin_menu")]
+            ])
+        )
+        return
+
+    await state.clear()
+    await message.answer(
+        f"✅ Минимальное время до отмены установлено: {hours} часов",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_settings")]
+        ])
+    )
+
+
+# ===== УПРАВЛЕНИЕ ФАЙЛАМИ =====
+
+@router.callback_query(F.data.startswith("admin_upload_files_"))
+async def admin_upload_files(callback: types.CallbackQuery, state: FSMContext):
+    """Начало загрузки файлов для смены"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("У вас нет прав администратора.", show_alert=True)
+        return
+
+    shift_id = int(callback.data.split("_")[-1])
+
+    session = SessionLocal()
+    try:
+        pdf_count = session.query(ShiftFile).filter(
+            ShiftFile.shift_id == shift_id,
+            ShiftFile.file_type == 'pdf'
+        ).count()
+
+        video_count = session.query(ShiftFile).filter(
+            ShiftFile.shift_id == shift_id,
+            ShiftFile.file_type == 'video'
+        ).count()
+
+        await state.update_data(shift_id=shift_id)
+
+        await callback.message.edit_text(
+            f"📎 Загрузка файлов для смены.\n\n"
+            f"PDF: {pdf_count}/4\n"
+            f"Видео: {video_count}/4\n\n"
+            "Отправьте PDF или видео файл (до 4 каждого типа).",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+            ])
+        )
+        await state.set_state(AdminStates.waiting_for_file_upload)
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.message(AdminStates.waiting_for_file_upload, F.document | F.video)
+async def admin_process_file_upload(message: types.Message, state: FSMContext):
+    """Обработка загруженного файла — с сохранением в media/"""
+    user_data = await state.get_data()
+    shift_id = user_data['shift_id']
+    session = SessionLocal()
+
+    try:
+        if message.document and message.document.mime_type == 'application/pdf':
+            file_type = 'pdf'
+            file_id = message.document.file_id
+            file_name = message.document.file_name
+            file_path = os.path.join('media', 'pdf', f"shift_{shift_id}_{file_name}")
+        elif message.video:
+            file_type = 'video'
+            file_id = message.video.file_id
+            file_name = f"video_{message.video.file_id}.mp4"
+            file_path = os.path.join('media', 'video', file_name)
+        else:
+            await message.answer("❌ Поддерживаются только PDF и видео-файлы.")
+            return
+
+        count = session.query(ShiftFile).filter(
+            ShiftFile.shift_id == shift_id,
+            ShiftFile.file_type == file_type
+        ).count()
+        if count >= 4:
+            await message.answer(f"❌ Достигнут лимит: {file_type.upper()} — 4 файла.")
+            return
+
+        file_object = await message.bot.download(file_id)
+        with open(file_path, 'wb') as f:
+            f.write(file_object.read())
+
+        shift_file = ShiftFile(
+            shift_id=shift_id,
+            file_type=file_type,
+            file_id=file_id,
+            file_name=file_name
+        )
+        session.add(shift_file)
+        session.commit()
+
+        await message.answer("✅ Файл успешно загружен и сохранён!")
+
+        pdf_count = session.query(ShiftFile).filter(
+            ShiftFile.shift_id == shift_id,
+            ShiftFile.file_type == 'pdf'
+        ).count()
+        video_count = session.query(ShiftFile).filter(
+            ShiftFile.shift_id == shift_id,
+            ShiftFile.file_type == 'video'
+        ).count()
+
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Загрузить ещё", callback_data=f"admin_upload_files_{shift_id}")],
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+        ])
+        await message.answer(
+            f"PDF: {pdf_count}/4\nВидео: {video_count}/4",
+            reply_markup=kb
+        )
+        await state.clear()
+
+    except Exception as e:
+        session.rollback()
+        logger.error(f"Ошибка загрузки файла: {e}")
+        await message.answer("❌ Ошибка при сохранении файла.")
+    finally:
+        session.close()
+
+
+# ===== ЭКСПОРТ ДАННЫХ =====
+
+@router.callback_query(F.data == "admin_export_csv")
+async def admin_export_csv(callback: types.CallbackQuery):
+    """Экспорт всех броней в CSV"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("❌ Доступ запрещён.", show_alert=True)
+        return
+
+    session = SessionLocal()
+    try:
+        bookings = session.query(Booking).join(Shift).join(User).all()
+        if not bookings:
+            await callback.answer("⚠️ Нет данных для экспорта.", show_alert=True)
+            return
+
+        output = StringIO()
+        writer = csv.writer(output, delimiter=';')
+
+        writer.writerow([
+            'date', 'shift_type', 'workshop', 'supervisor',
+            'worker_full_name', 'worker_telegram_id', 'booking_time',
+            'status', 'feedback_q1', 'feedback_q2', 'feedback_q3',
+            'feedback_q4', 'feedback_q5', 'feedback_q6', 'feedback_q7',
+            'feedback_q8', 'feedback_q9', 'feedback_q10', 'feedback_q11',
+            'feedback_q12', 'feedback_q13', 'feedback_q14', 'rating_value'
+        ])
+
+        for b in bookings:
+            feedback = session.query(Feedback).filter(Feedback.booking_id == b.id).first()
+            rating = session.query(Rating).filter(Rating.booking_id == b.id).first()
+
+            writer.writerow([
+                b.shift.date,
+                b.shift.shift_type,
+                b.shift.workshop,
+                b.shift.supervisor,
+                b.full_name,
+                b.user.telegram_id,
+                b.booking_time.strftime('%Y-%m-%d %H:%M:%S'),
+                b.status,
+                getattr(feedback, 'q1', ''),
+                getattr(feedback, 'q2', ''),
+                getattr(feedback, 'q3', ''),
+                getattr(feedback, 'q4', ''),
+                getattr(feedback, 'q5', ''),
+                getattr(feedback, 'q6', ''),
+                getattr(feedback, 'q7', ''),
+                getattr(feedback, 'q8', ''),
+                getattr(feedback, 'q9', ''),
+                getattr(feedback, 'q10', ''),
+                getattr(feedback, 'q11', ''),
+                getattr(feedback, 'q12', ''),
+                getattr(feedback, 'q13', ''),
+                getattr(feedback, 'q14', ''),
+                getattr(rating, 'rating_value', '')
+            ])
+
+        file_content = output.getvalue().encode('utf-8-sig')
+
+        await callback.bot.send_document(
+            chat_id=callback.from_user.id,
+            document=types.BufferedInputFile(
+                file=file_content,
+                filename="bookings_export.csv"
+            ),
+            caption="✅ Экспорт завершён"
+        )
+        await callback.answer("📤 Файл отправлен!")
+    except Exception as e:
+        logger.error(f"admin_export_csv error: {e}")
+        await callback.answer(f"❌ Ошибка: {str(e)}")
+    finally:
+        session.close()
+
+
+# ===== ОЦЕНКА СОТРУДНИКОВ =====
+
+@router.callback_query(F.data.startswith("rate_worker_"))
+async def rate_worker(callback: types.CallbackQuery, state: FSMContext):
+    """Начало оценки сотрудника"""
+    booking_id = int(callback.data.split("_")[-1])
+    session = SessionLocal()
+    try:
+        booking = session.query(Booking).filter(Booking.id == booking_id).first()
+        if not booking:
+            await callback.answer("Бронь не найдена", show_alert=True)
+            return
+
+        await state.update_data(booking_id=booking_id)
+        await callback.message.edit_text(
+            f"Оцените сотрудника {booking.full_name} по 10-балльной шкале:\n\n"
+            "1 – очень плохо\n5 – средне\n10 – отлично",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=str(i), callback_data=f"rating_val_{i}") for i in [1, 3, 5, 7, 10]]
+            ])
+        )
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data.startswith("rate_"))
+async def process_rating(callback: types.CallbackQuery):
+    """Обработка оценки сотрудника руководителем"""
+    try:
+        parts = callback.data.split("_")
+        if len(parts) != 3:
+            await callback.answer("❌ Неверный формат запроса.", show_alert=True)
+            return
+
+        booking_id = int(parts[1])
+        rating_value = int(parts[2])
+
+        session = SessionLocal()
+        try:
+            booking = session.query(Booking).filter(Booking.id == booking_id).first()
+            if not booking:
+                await callback.message.edit_text("❌ Бронь не найдена.")
+                await callback.answer()
+                return
+
+            existing = session.query(Rating).filter(
+                Rating.booking_id == booking_id,
+                Rating.supervisor_id == callback.from_user.id
+            ).first()
+
+            if existing:
+                await callback.message.edit_text("✅ Вы уже оценили этого сотрудника.")
+                await callback.answer()
+                return
+
+            rating = Rating(
+                booking_id=booking.id,
+                worker_id=booking.user_id,
+                supervisor_id=callback.from_user.id,
+                rating_value=rating_value
+            )
+            session.add(rating)
+            session.commit()
+
+            await callback.message.edit_text(f"✅ Оценка {rating_value} сохранена!")
+            await callback.answer()
+
+        except Exception as e:
+            session.rollback()
+            logger.error(f"Ошибка при сохранении оценки: {e}")
+            await callback.message.edit_text("❌ Ошибка при сохранении.")
+            await callback.answer()
+        finally:
+            session.close()
+
+    except ValueError:
+        await callback.answer("❌ Ошибка: неверные данные.", show_alert=True)
+    except Exception as e:
+        logger.error(f"Неожиданная ошибка: {e}")
+        await callback.answer("❌ Системная ошибка.", show_alert=True)
+
+
+@router.callback_query(F.data == "confirm_clear_queue")
+async def admin_clear_queue(callback: types.CallbackQuery):
+    """Очистка всей очереди"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("❌ У вас нет прав администратора.", show_alert=True)
+        return
+
+    session = SessionLocal()
+    try:
+        # Получаем количество записей перед удалением для отчета
+        queue_count = session.query(Queue).count()
+
+        # Очищаем всю очередь
+        session.query(Queue).delete()
+        session.commit()
+
+        await callback.message.edit_text(
+            f"✅ Очередь очищена! Удалено {queue_count} записей.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 В меню очереди", callback_data="admin_queue_management")],
+                [InlineKeyboardButton(text="🔙 В админ-меню", callback_data="admin_menu")]
+            ])
+        )
+        await callback.answer()
+    except Exception as e:
+        session.rollback()
+        logger.error(f"Ошибка при очистке очереди: {e}")
+        await callback.message.edit_text(
+            "❌ Ошибка при очистке очереди.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_queue_management")]
+            ])
+        )
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data == "admin_clear_queue_confirm")
+async def admin_confirm_clear_queue(callback: types.CallbackQuery):
+    """Подтверждение очистки очереди"""
+    if not is_admin(callback.from_user.id):
+        await callback.answer("❌ У вас нет прав администратора.", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        "⚠️ Вы уверены, что хотите очистить ВСЮ очередь?\n\n"
+        "Это действие нельзя отменить!",
+        reply_markup=get_confirmation_keyboard("clear_queue")
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "cancel_clear_queue")
+async def admin_cancel_clear_queue(callback: types.CallbackQuery):
+    """Отмена очистки очереди"""
+    await callback.message.edit_text(
+        "❌ Очистка очереди отменена.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 В меню очереди", callback_data="admin_queue_management")]
+        ])
+    )
+    await callback.answer()
+
+
+# Обработчик для кнопки бездействия (номер страницы)
+@router.callback_query(F.data == "no_action")
+async def no_action_handler(callback: types.CallbackQuery):
+    """Обработчик для кнопок без действия"""
+    await callback.answer("Эта дата недоступна для бронирования", show_alert=True)
+
+
+@router.message(AdminStates.waiting_for_supervisor_ids)
+async def admin_process_supervisor_ids(message: types.Message):
+    """Отправка тестовых форм оценки указанным руководителям"""
+    try:
+        raw_ids = [x.strip() for x in message.text.split(",") if x.strip()]
+        supervisor_ids = []
+        invalid_ids = []
+
+        for raw_id in raw_ids:
+            try:
+                sup_id = int(raw_id)
+                supervisor_ids.append(sup_id)
+            except ValueError:
+                invalid_ids.append(raw_id)
+
+        if invalid_ids:
+            await message.answer(
+                f"❌ Эти значения не являются числами:\n"
+                f"<code>{', '.join(invalid_ids)}</code>\n\n"
+                "Введите корректные 9-ти значные Telegram ID через запятую.\n"
+                "Пример: <code>123456789, 987654321</code>",
+                parse_mode="HTML"
+            )
+            return
+
+        if not supervisor_ids:
+            await message.answer(
+                "❌ Не указано ни одного корректного ID.\n\n"
+                "Введите ID через запятую или нажмите «Назад».",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+                ])
+            )
+            return
+
+    except Exception as e:
+        logger.error(f"Ошибка парсинга ID: {e}")
+        await message.answer("❌ Ошибка обработки ввода. Попробуйте снова.")
+        return
+
+    session = SessionLocal()
+    try:
+        yesterday = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+        shifts = session.query(Shift).filter(Shift.date == yesterday).all()
+
+        total_sent = 0
+        failed_chats = []
+
+        for shift in shifts:
+            bookings = session.query(Booking).filter(Booking.shift_id == shift.id).all()
+            for booking in bookings:
+                for sup_id in supervisor_ids:
+                    try:
+                        await message.bot.send_chat_action(sup_id, "typing")
+
+                        kb = InlineKeyboardMarkup(inline_keyboard=[
+                            [
+                                InlineKeyboardButton(text="1", callback_data=f"rate_{booking.id}_1"),
+                                InlineKeyboardButton(text="3", callback_data=f"rate_{booking.id}_3"),
+                                InlineKeyboardButton(text="5", callback_data=f"rate_{booking.id}_5"),
+                                InlineKeyboardButton(text="7", callback_data=f"rate_{booking.id}_7"),
+                                InlineKeyboardButton(text="10", callback_data=f"rate_{booking.id}_10")
+                            ]
+                        ])
+                        await message.bot.send_message(
+                            sup_id,
+                            f"🧪 ТЕСТ: Оцените сотрудника:\n\n"
+                            f"ФИО: {booking.full_name}\n"
+                            f"Смена: {shift.date} ({'День' if shift.shift_type == 'day' else 'Ночь'})",
+                            reply_markup=kb
+                        )
+                        total_sent += 1
+                    except Exception as e:
+                        error_msg = str(e).lower()
+                        if "chat not found" in error_msg or "bot is not a member" in error_msg:
+                            if sup_id not in failed_chats:
+                                failed_chats.append(sup_id)
+                        else:
+                            logger.error(f"Ошибка при отправке оценки {sup_id}: {e}")
+
+        result_lines = []
+        if total_sent > 0:
+            result_lines.append(f"✅ Успешно отправлено: {total_sent} сообщений.")
+
+        if failed_chats:
+            result_lines.append(
+                f"⚠️ Следующие ID недоступны (пользователь не стартовал бот):\n"
+                f"<code>{', '.join(map(str, failed_chats))}</code>\n"
+                "Попробуйте ещё раз:"
+            )
+
+        if not result_lines:
+            result_lines.append("❌ Ничего не отправлено. Введите ID снова:")
+
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+        ])
+
+        await message.answer("\n\n".join(result_lines), reply_markup=kb, parse_mode="HTML")
+
+    except Exception as e:
+        logger.error(f"Критическая ошибка в send_ratings: {e}")
+        await message.answer(
+            "❌ Произошла системная ошибка.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+            ])
+        )
+    finally:
+        session.close()
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+# bot/handlers/service.py
+from datetime import datetime, timedelta
+import os
+import logging
+import csv
+import io
+import psutil
+from functools import wraps
+from aiogram import Router, types
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from sqlalchemy import func, text
+from sqlalchemy.exc import SQLAlchemyError
+
+from bot.states.user import AdminStates, FeedbackStates
+from database.models import Shift, Booking
+from database.db_session import SessionLocal
+from bot.services.scheduler import create_manual_backup
+
+logger = logging.getLogger(__name__)
+router = Router()
+
+# Получаем ID поддержки из переменных окружения
+SUPPORT_CHAT_ID = os.getenv('SUPPORT_CHAT_ID')
+if SUPPORT_CHAT_ID:
+    try:
+        SUPPORT_CHAT_ID = int(SUPPORT_CHAT_ID)
+    except ValueError:
+        SUPPORT_CHAT_ID = None
+        logger.warning("❌ Некорректный формат SUPPORT_CHAT_ID в .env")
+
+
+def is_support(telegram_id: int | str | None) -> bool:
+    """Проверяет, является ли пользователь поддержкой"""
+    if SUPPORT_CHAT_ID is None:
+        logger.warning("⚠️ SUPPORT_CHAT_ID не установлен в .env")
+        return False
+
+    try:
+        telegram_id_int = int(telegram_id)
+        return telegram_id_int == SUPPORT_CHAT_ID
+    except (ValueError, TypeError):
+        return False
+
+
+def support_required(func):
+    """Декоратор для проверки прав поддержки"""
+
+    @wraps(func)
+    async def wrapper(message: types.Message, *args, **kwargs):
+        if not is_support(message.from_user.id):
+            await message.answer("❌ Доступ запрещён. Только поддержка может использовать служебные команды.")
+            return
+        return await func(message, *args, **kwargs)
+
+    return wrapper
+
+
+def check_database_health():
+    """Проверяет работоспособность базы данных"""
+    try:
+        session = SessionLocal()
+        # Простой запрос для проверки соединения
+        session.execute(text("SELECT 1"))
+        session.close()
+        return True, "✅ База данных работает нормально"
+    except SQLAlchemyError as e:
+        return False, f"❌ Ошибка базы данных: {str(e)}"
+
+
+def get_system_status():
+    """Получает статус системы"""
+    try:
+        # Использование памяти
+        memory = psutil.virtual_memory()
+        # Использование CPU
+        cpu_percent = psutil.cpu_percent(interval=1)
+        # Дисковое пространство
+        disk = psutil.disk_usage('/')
+
+        status_lines = [
+            "🖥️ **Статус системы:**",
+            f"💾 Память: {memory.percent}% использовано",
+            f"⚡ CPU: {cpu_percent}% загружен",
+            f"💿 Диск: {disk.percent}% заполнено",
+            f"📊 Свободно на диске: {disk.free // (1024 ** 3)} GB"
+        ]
+
+        # Проверка базы данных
+        db_healthy, db_message = check_database_health()
+        status_lines.append(f"🗃️ {db_message}")
+
+        return "\n".join(status_lines)
+
+    except Exception as e:
+        return f"❌ Ошибка получения статуса: {str(e)}"
+
+
+def convert_logs_to_csv():
+    """Конвертирует логи в CSV формат"""
+    log_file = 'logs/bot.log'
+    if not os.path.exists(log_file):
+        return None, "📭 Лог-файл не найден"
+
+    try:
+        # Создаем CSV в памяти
+        output = io.StringIO()
+        writer = csv.writer(output, delimiter=';')
+
+        # Заголовки CSV
+        writer.writerow(['Timestamp', 'Level', 'Module', 'Message'])
+
+        # Читаем и парсим логи
+        with open(log_file, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+
+                # Парсим строку лога (формат: "2024-01-15 10:30:45 | INFO | bot.handlers.user | Сообщение")
+                parts = line.split(' | ', 3)
+                if len(parts) == 4:
+                    timestamp, level, module, message = parts
+                    writer.writerow([timestamp.strip(), level.strip(), module.strip(), message.strip()])
+                else:
+                    # Если формат не стандартный, записываем всю строку в колонку Message
+                    writer.writerow([datetime.now().strftime('%Y-%m-%d %H:%M:%S'), 'UNKNOWN', 'UNKNOWN', line])
+
+        csv_content = output.getvalue()
+        output.close()
+
+        return csv_content.encode('utf-8-sig'), None  # BOM для Excel
+
+    except Exception as e:
+        return None, f"❌ Ошибка конвертации логов: {str(e)}"
+
+
+# ===== СЛУЖЕБНЫЕ КОМАНДЫ =====
+
+@router.message(Command("status"))
+@support_required
+async def cmd_status(message: types.Message):
+    """Показывает статус системы"""
+    status = get_system_status()
+    await message.answer(status, parse_mode="Markdown")
+
+
+@router.message(Command("logs"))
+@support_required
+async def cmd_logs(message: types.Message):
+    """Отправляет логи в формате CSV"""
+    csv_content, error = convert_logs_to_csv()
+
+    if error:
+        await message.answer(error)
+        return
+
+    try:
+        await message.answer_document(
+            document=types.BufferedInputFile(
+                file=csv_content,
+                filename=f"bot_logs_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+            ),
+            caption="📋 Логи бота в формате CSV"
+        )
+    except Exception as e:
+        logger.error(f"Ошибка отправки CSV логов: {e}")
+        await message.answer("❌ Ошибка при отправке файла логов")
+
+
+@router.message(Command("daily_summary"))
+@support_required
+async def cmd_daily_summary(message: types.Message):
+    """Ручная отправка ежедневной сводки для тестирования"""
+    now = datetime.now()
+    yesterday = (now - timedelta(days=1)).strftime('%Y-%m-%d')
+
+    session = SessionLocal()
+    try:
+        new_bookings = session.query(Booking).filter(
+            func.date(Booking.booking_time) == yesterday
+        ).count()
+
+        cancelled = session.query(Booking).filter(
+            Booking.status == 'cancelled',
+            func.date(Booking.updated_at) == yesterday
+        ).count()
+
+        text = (
+            f"📊 *Ежедневная сводка* ({yesterday})\n\n"
+            f"🆕 Новые брони: {new_bookings}\n"
+            f"❌ Отмены: {cancelled}"
+        )
+
+        await message.answer(text, parse_mode="Markdown")
+
+    except Exception as e:
+        logger.error(f"Ошибка при генерации сводки: {e}")
+        await message.answer("❌ Ошибка при формировании сводки.")
+    finally:
+        session.close()
+
+
+@router.message(Command("upload_files"))
+@support_required
+async def cmd_upload_files(message: types.Message):
+    """Тестовая команда: выбрать смену для загрузки файлов"""
+    session = SessionLocal()
+    try:
+        shifts = session.query(Shift).order_by(Shift.date).all()
+
+        if not shifts:
+            await message.answer("📭 Нет доступных смен.")
+            return
+
+        buttons = []
+        for shift in shifts:
+            shift_type = "День" if shift.shift_type == "day" else "Ночь"
+            text = f"{shift.date} ({shift_type})"
+            callback_data = f"admin_upload_files_{shift.id}"
+            buttons.append([InlineKeyboardButton(text=text, callback_data=callback_data)])
+
+        buttons.append([InlineKeyboardButton(text="Отмена", callback_data="admin_menu")])
+
+        await message.answer(
+            "📁 Выберите смену для загрузки файлов:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+        )
+    except Exception as e:
+        logger.error(f"Ошибка в /upload_files: {e}")
+        await message.answer("❌ Ошибка при загрузке списка смен.")
+    finally:
+        session.close()
+
+
+@router.message(Command("test_feedback"))
+@support_required
+async def cmd_test_feedback(message: types.Message, state: FSMContext):
+    """Тестовый запуск опроса для текущего пользователя"""
+    await message.answer(
+        "📝 *Анонимный опрос после смены*\n\n"
+        "1. До меня довели правила трудового распорядка, обязанности и требования.\n\n"
+        "Оцените по шкале от 1 до 10:",
+        parse_mode="Markdown"
+    )
+    await state.set_state(FeedbackStates.q1)
+    await state.update_data(feedback_booking_id=999)
+
+
+@router.message(Command("send_ratings"))
+@support_required
+async def cmd_send_ratings(message: types.Message, state: FSMContext):
+    """Поддержка вводит ID руководителей через запятую"""
+    await message.answer("Введите Telegram ID сменных руководителей через запятую:")
+    await state.set_state(AdminStates.waiting_for_supervisor_ids)
+
+
+@router.message(Command("backup_db"))
+@support_required
+async def cmd_backup(message: types.Message):
+    """Ручное создание бэкапа базы данных"""
+    await message.answer("🔄 Создание резервной копии базы данных...")
+
+    backup_path = create_manual_backup()
+
+    if backup_path:
+        await message.answer(f"✅ Резервная копия создана:\n`{backup_path}`", parse_mode="Markdown")
+
+        # Отправляем файл поддержке
+        try:
+            with open(backup_path, 'rb') as backup_file:
+                await message.answer_document(
+                    document=types.BufferedInputFile(
+                        file=backup_file.read(),
+                        filename=os.path.basename(backup_path)
+                    ),
+                    caption="📁 Резервная копия базы данных"
+                )
+        except Exception as e:
+            logger.error(f"Ошибка отправки файла бэкапа: {e}")
+            await message.answer("⚠️ Бэкап создан, но не удалось отправить файл")
+    else:
+        await message.answer("❌ Ошибка при создании резервной копии")
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+# bot/handlers/user.py
+from aiogram import Router, types, F
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import FSInputFile
+from bot.keyboards.user import (
+    get_main_menu,
+    get_schedule_keyboard,
+    get_confirm_booking_keyboard,
+    get_shifts_for_date,
+    get_my_bookings_keyboard,
+    get_booking_actions_keyboard
+)
+from bot.states.user import BookingStates, FeedbackStates
+from bot.services.scheduler import get_remaining_time_to_shift
+from database.models import User, Shift, Booking, Queue, Feedback, ShiftFile
+from database.db_session import SessionLocal
+from bot.services.utils import validate_full_name, check_consecutive_days
+
+from datetime import datetime, timedelta, timezone
+import os
+import logging
+
+logger = logging.getLogger(__name__)
+
+router = Router()
+
+
+def get_or_create_user(session, telegram_id: int, full_name: str) -> User:
+    """
+    Получает пользователя по Telegram ID или создаёт нового.
+    Гарантирует корректный user.id.
+    """
+    user = session.query(User).filter(User.telegram_id == telegram_id).first()
+    if not user:
+        user = User(
+            telegram_id=telegram_id,
+            full_name=full_name
+        )
+        session.add(user)
+        session.flush()
+        session.commit()
+    return user
+
+
+@router.message(Command("start"))
+async def cmd_start(message: types.Message):
+    """Обработчик команды /start"""
+    session = SessionLocal()
+    try:
+        user = get_or_create_user(session, message.from_user.id, message.from_user.full_name)
+
+        await message.answer(
+            "👋 Привет! Я помогу тебе забронировать смену.\n"
+            "Выбери действие:",
+            reply_markup=get_main_menu()
+        )
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data == "main_menu")
+async def main_menu(callback: types.CallbackQuery):
+    """Возврат в главное меню"""
+    await callback.message.edit_text("Главное меню:", reply_markup=get_main_menu())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "schedule")
+async def show_schedule(callback: types.CallbackQuery):
+    """Показать расписание на 28 дней"""
+    await callback.message.edit_text("Выберите дату:", reply_markup=get_schedule_keyboard())
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("date_"))
+async def select_date(callback: types.CallbackQuery):
+    """Выбор даты из календаря"""
+    date_str = callback.data.split("_")[1]
+    await callback.message.edit_text(
+        f"Вы выбрали дату {date_str}.\n\nВыберите смену:",
+        reply_markup=get_shifts_for_date(date_str)
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("shift_"))
+async def select_shift(callback: types.CallbackQuery, state: FSMContext):
+    """Выбор типа смены (день/ночь)"""
+    data = callback.data.split("_")
+    shift_type = data[1]
+    date_str = data[2]
+
+    session = SessionLocal()
+    try:
+        shift = session.query(Shift).filter(
+            Shift.date == date_str,
+            Shift.shift_type == shift_type
+        ).first()
+
+        if not shift:
+            await callback.answer("Эта смена недоступна", show_alert=True)
+            return
+
+        if shift.available_slots <= 0:
+            await callback.message.edit_text(
+                f"К сожалению, на {date_str} ({'день' if shift_type == 'day' else 'ночь'}) "
+                "нет свободных мест.\n\nХотите встать в очередь?",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="✅ Встать в очередь", callback_data=f"join_queue_{shift.id}")],
+                    [InlineKeyboardButton(text="🔙 Назад", callback_data="schedule")]
+                ])
+            )
+            await callback.answer()
+            return
+
+        await callback.message.edit_text(
+            f"Вы выбрали смену:\n\n"
+            f"Дата: {date_str}\n"
+            f"Смена: {'День' if shift_type == 'day' else 'Ночь'}\n"
+            f"Цех: {shift.workshop}\n"
+            f"Руководитель: {shift.supervisor}\n"
+            f"Свободных мест: {shift.available_slots}\n\n"
+            "Введите ваше ФИО в формате: Фамилия И.И. (например: Иванов А.А.)",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="schedule")]
+            ])
+        )
+
+        await state.update_data(shift_id=shift.id, shift_type=shift_type, date_str=date_str)
+        await state.set_state(BookingStates.waiting_for_full_name)
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.message(BookingStates.waiting_for_full_name)
+async def process_full_name(message: types.Message, state: FSMContext):
+    """Обработка введенного ФИО"""
+    full_name = message.text.strip()
+
+    if not validate_full_name(full_name):
+        await message.answer(
+            "❌ ФИО должно быть в формате: Фамилия И.И. (например: Иванов А.А.)\n\n"
+            "Пожалуйста, введите корректное ФИО:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Отмена", callback_data="schedule")]
+            ])
+        )
+        return
+
+    user_data = await state.get_data()
+    shift_id = user_data['shift_id']
+
+    session = SessionLocal()
+    try:
+        user = get_or_create_user(session, message.from_user.id, message.from_user.full_name)
+
+        existing_booking = session.query(Booking).join(Shift).filter(
+            Booking.user_id == user.id,
+            Shift.date == user_data['date_str'],
+            Booking.status == 'active'
+        ).first()
+
+        if existing_booking:
+            await message.answer(
+                "❌ Вы уже забронировали смену на эту дату.\n\n"
+                "Один пользователь не может бронировать две смены в один день.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🔙 Назад", callback_data="schedule")]
+                ])
+            )
+            await state.clear()
+            return
+
+        if not check_consecutive_days(user.id, user_data['date_str'], user_data['shift_type'], session):
+            await message.answer(
+                "❌ Нельзя бронировать смену, так как это нарушает правило 'максимум 2 дня подряд'.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🔙 Назад", callback_data="schedule")]
+                ])
+            )
+            await state.clear()
+            return
+
+        await state.update_data(full_name=full_name)
+        shift = session.query(Shift).filter(Shift.id == shift_id).first()
+
+        await message.answer(
+            f"Подтвердите бронирование:\n\n"
+            f"Дата: {user_data['date_str']}\n"
+            f"Смена: {'День' if user_data['shift_type'] == 'day' else 'Ночь'}\n"
+            f"Цех: {shift.workshop}\n"
+            f"Руководитель: {shift.supervisor}\n"
+            f"Ваше ФИО: {full_name}",
+            reply_markup=get_confirm_booking_keyboard(shift_id, user_data['shift_type'], user_data['date_str'])
+        )
+
+        await state.set_state(BookingStates.confirming_booking)
+    finally:
+        session.close()
+
+
+@router.callback_query(BookingStates.confirming_booking, F.data.startswith("confirm_booking_"))
+async def confirm_booking(callback: types.CallbackQuery, state: FSMContext):
+    """Подтверждение бронирования"""
+    data = callback.data.split("_")
+    shift_id = int(data[2])
+    shift_type = data[3]
+    date_str = data[4]
+
+    user_data = await state.get_data()
+    full_name = user_data['full_name']
+
+    session = SessionLocal()
+    try:
+        user = get_or_create_user(session, callback.from_user.id, callback.from_user.full_name)
+        shift = session.query(Shift).filter(Shift.id == shift_id).first()
+
+        booking = Booking(
+            user_id=user.id,
+            shift_id=shift_id,
+            full_name=full_name,
+            status='active'
+        )
+        session.add(booking)
+        shift.available_slots -= 1
+        session.commit()
+
+        # Основное сообщение о подтверждении
+        await callback.message.edit_text(
+            f"✅ Бронирование успешно!\n\n"
+            f"Дата: {date_str}\n"
+            f"Смена: {'День' if shift_type == 'day' else 'Ночь'}\n"
+            f"Цех: {shift.workshop}\n"
+            f"Руководитель: {shift.supervisor}\n"
+            f"Ваше ФИО: {full_name}\n\n"
+            "Вы получите напоминание перед сменой."
+        )
+
+        # ДОБАВЛЕНО: Отправка прикрепленных файлов
+        shift_files = session.query(ShiftFile).filter(ShiftFile.shift_id == shift_id).all()
+
+        if shift_files:
+            await callback.message.answer("📎 Прикрепленные материалы к смене:")
+
+            # Отправляем PDF файлы
+            pdf_files = [f for f in shift_files if f.file_type == 'pdf']
+            for file in pdf_files:
+                try:
+                    if os.path.exists(file.file_path):
+                        await callback.bot.send_document(
+                            chat_id=callback.from_user.id,
+                            document=FSInputFile(file.file_path),
+                            caption=f"📄 {file.file_name}"
+                        )
+                    else:
+                        logger.warning(f"Файл не найден: {file.file_path}")
+                except Exception as e:
+                    logger.error(f"Ошибка отправки PDF {file.file_name}: {e}")
+
+            # Отправляем видео файлы
+            video_files = [f for f in shift_files if f.file_type == 'video']
+            for file in video_files:
+                try:
+                    if os.path.exists(file.file_path):
+                        await callback.bot.send_document(
+                            chat_id=callback.from_user.id,
+                            document=FSInputFile(file.file_path),
+                            caption=f"📄 {file.file_name}"
+                        )
+                    else:
+                        logger.warning(f"Файл не найден: {file.file_path}")
+                except Exception as e:
+                    logger.error(f"Ошибка отправки видео {file.file_name}: {e}")
+
+        await state.clear()
+        await callback.answer()
+
+    except Exception as e:
+        session.rollback()
+        logger.error(f"Ошибка при подтверждении брони: {e}")
+        await callback.message.answer("❌ Ошибка при бронировании.")
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data == "my_bookings")
+async def my_bookings(callback: types.CallbackQuery):
+    """Показать список активных броней"""
+    session = SessionLocal()
+    try:
+        user = get_or_create_user(session, callback.from_user.id, callback.from_user.full_name)
+        bookings = session.query(Booking).filter(
+            Booking.user_id == user.id,
+            Booking.status == 'active'
+        ).all()
+
+        if not bookings:
+            await callback.message.edit_text(
+                "У вас нет активных броней.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+                ])
+            )
+        else:
+            await callback.message.edit_text(
+                "Ваши активные брони:",
+                reply_markup=get_my_bookings_keyboard(bookings)
+            )
+
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data.startswith("booking_"))
+async def booking_details(callback: types.CallbackQuery):
+    """Детали брони"""
+    booking_id = int(callback.data.split("_")[1])
+
+    session = SessionLocal()
+    try:
+        booking = session.query(Booking).filter(Booking.id == booking_id).first()
+        if not booking:
+            await callback.answer("Бронь не найдена", show_alert=True)
+            return
+
+        await callback.message.edit_text(
+            f"Детали брони:\n\n"
+            f"Дата: {booking.shift.date}\n"
+            f"Смена: {'День' if booking.shift.shift_type == 'day' else 'Ночь'}\n"
+            f"Цех: {booking.shift.workshop}\n"
+            f"Руководитель: {booking.shift.supervisor}\n"
+            f"Ваше ФИО: {booking.full_name}\n"
+            f"Статус: {'Активна' if booking.status == 'active' else 'Отменена'}\n"
+            f"Время бронирования: {booking.booking_time.strftime('%d.%m.%Y %H:%M')}",
+            reply_markup=get_booking_actions_keyboard(booking_id)
+        )
+
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data.startswith("cancel_booking_"))
+async def cancel_booking(callback: types.CallbackQuery):
+    """Отмена брони"""
+    booking_id = int(callback.data.split("_")[2])
+
+    session = SessionLocal()
+    try:
+        booking = session.query(Booking).filter(Booking.id == booking_id).first()
+        if not booking:
+            await callback.answer("Бронь не найдена", show_alert=True)
+            return
+
+        min_cancel_hours = int(os.getenv('MIN_CANCEL_HOURS', 24))
+        remaining_time = get_remaining_time_to_shift(booking.shift.date, booking.shift.shift_type)
+        hours_left = remaining_time.total_seconds() / 3600
+
+        if hours_left < min_cancel_hours:
+            await callback.answer(f"Нельзя отменить менее чем за {min_cancel_hours} часов", show_alert=True)
+            return
+
+        booking.status = 'cancelled'
+        booking.shift.available_slots += 1
+        session.commit()
+
+        next_in_queue = session.query(Queue).filter(
+            Queue.shift_id == booking.shift_id,
+            Queue.notified == False
+        ).order_by(Queue.position).first()
+
+        if next_in_queue:
+            try:
+                await callback.bot.send_message(
+                    next_in_queue.user.telegram_id,
+                    f"Свободно место на {booking.shift.date} ({'день' if booking.shift.shift_type == 'day' else 'ночь'}). "
+                    "Подтвердите бронирование в течение 1 часа:",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"confirm_queue_{next_in_queue.id}")],
+                        [InlineKeyboardButton(text="❌ Отказаться", callback_data=f"decline_queue_{next_in_queue.id}")]
+                    ])
+                )
+                next_in_queue.notified = True
+                next_in_queue.reservation_time = datetime.now() + timedelta(hours=1)
+                session.commit()
+            except Exception as e:
+                logger.error(f"Queue notify error: {e}")
+                session.rollback()
+
+        await callback.message.edit_text("✅ Бронь отменена! Место доступно.")
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data.startswith("join_queue_"))
+async def join_queue(callback: types.CallbackQuery):
+    """Встать в очередь"""
+    try:
+        shift_id = int(callback.data.split("_")[-1])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректный запрос", show_alert=True)
+        return
+
+    session = SessionLocal()
+    try:
+        shift = session.query(Shift).filter(Shift.id == shift_id).first()
+        if not shift:
+            await callback.answer("Смена не найдена", show_alert=True)
+            return
+
+        user = get_or_create_user(session, callback.from_user.id, callback.from_user.full_name)
+
+        existing = session.query(Queue).filter(
+            Queue.user_id == user.id,
+            Queue.shift_id == shift_id
+        ).first()
+
+        if existing:
+            await callback.answer("Вы уже в очереди", show_alert=True)
+            return
+
+        position = session.query(Queue).filter(Queue.shift_id == shift_id).count() + 1
+
+        queue_item = Queue(
+            user_id=user.id,
+            shift_id=shift_id,
+            position=position,
+            created_at=datetime.now(timezone.utc),
+            notified=False
+        )
+        session.add(queue_item)
+        session.commit()
+
+        shift_name = "День" if shift.shift_type == "day" else "Ночь"
+        await callback.message.edit_text(
+            f"✅ Вы встали в очередь на {shift.date} ({shift_name}).\n"
+            f"Ваша позиция: {position}"
+        )
+        await callback.answer()
+    except Exception as e:
+        logger.error(f"join_queue error: {e}")
+        await callback.answer("Ошибка при добавлении в очередь.", show_alert=True)
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data == "show_my_queue")
+async def show_my_queue(callback: types.CallbackQuery):
+    """Показать очередь пользователя"""
+    session = SessionLocal()
+    try:
+        user = get_or_create_user(session, callback.from_user.id, callback.from_user.full_name)
+        queue_items = session.query(Queue).filter(Queue.user_id == user.id).all()
+
+        if not queue_items:
+            await callback.message.edit_text("Вы не стоите ни в одной очереди.")
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+            ])
+        else:
+            text = "Ваши позиции в очередях:\n\n"
+            for item in queue_items:
+                shift = session.query(Shift).filter(Shift.id == item.shift_id).first()
+                if not shift:
+                    continue
+                shift_type = "День" if shift.shift_type == "day" else "Ночь"
+                text += f"• {shift.date} ({shift_type}) — позиция {item.position}\n"
+
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🗑️ Выйти из всех", callback_data="leave_queue_all")],
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+            ])
+            await callback.message.edit_text(text, reply_markup=kb)
+
+        await callback.answer()
+    except Exception as e:
+        logger.error(f"Ошибка в show_my_queue: {e}")
+        await callback.message.edit_text(
+            "Произошла ошибка при получении очереди.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+            ])
+        )
+        await callback.answer()
+    finally:
+        session.close()
+
+
+@router.callback_query(F.data == "leave_queue_all")
+async def leave_queue_all(callback: types.CallbackQuery):
+    """Выйти из всех очередей"""
+    session = SessionLocal()
+    try:
+        user = get_or_create_user(session, callback.from_user.id, callback.from_user.full_name)
+
+        deleted_count = session.query(Queue).filter(Queue.user_id == user.id).delete()
+        session.commit()
+
+        if deleted_count > 0:
+            await callback.message.edit_text(f"✅ Вышли из {deleted_count} очередей.")
+        else:
+            await callback.message.edit_text("Вы не стояли ни в одной очереди.")
+
+        await callback.answer()
+    except Exception as e:
+        logger.error(f"leave_queue_all error: {e}")
+        await callback.answer("Ошибка при выходе из очереди.", show_alert=True)
+    finally:
+        session.close()
+
+
+@router.message(FeedbackStates.q1)
+async def feedback_q1(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q1=message.text)
+    await message.answer("2. Инструктаж по технике безопасности был достаточным и понятным.\nОцените от 1 до 10:",
+                         parse_mode="Markdown")
+    await state.set_state(FeedbackStates.q2)
+
+
+@router.message(FeedbackStates.q2)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q2=message.text)
+    await message.answer("3. Рабочее место было готово к началу смены.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q3)
+
+
+@router.message(FeedbackStates.q3)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q3=message.text)
+    await message.answer("4. Мне объяснили как моя работа влияет на общий процесс/результат.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q4)
+
+
+@router.message(FeedbackStates.q4)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q4=message.text)
+    await message.answer(
+        "5. Уровень сложности задач был для меня оптимальным и соответствовал информации инструктажа.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q5)
+
+
+@router.message(FeedbackStates.q5)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q5=message.text)
+    await message.answer("6. Я понимал(-а), как моя работа влияет на общий процесс/результат.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q6)
+
+
+@router.message(FeedbackStates.q6)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q6=message.text)
+    await message.answer("7. Координатор был доступен для вопросов и консультаций.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q7)
+
+
+@router.message(FeedbackStates.q7)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q7=message.text)
+    await message.answer(
+        "8. Критические замечания подавались так, что помогали развитию и пониманию процесса.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q8)
+
+
+@router.message(FeedbackStates.q8)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q8=message.text)
+    await message.answer("9. Коллектив принимал меня как полноценного участника команды.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q9)
+
+
+@router.message(FeedbackStates.q9)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q9=message.text)
+    await message.answer(
+        "10. Коммуникация по всем вопросам с руководителем смены /бригадиром была простой и доступной.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q10)
+
+
+@router.message(FeedbackStates.q10)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q10=message.text)
+    await message.answer(
+        "11. Условия труда (температура, освещение, шумы) соответствовали моим ожиданиям и были приемлемыми для работ.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q11)
+
+
+@router.message(FeedbackStates.q11)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q11=message.text)
+    await message.answer("12. В целом я доволен(-на) работой на предприятии.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q12)
+
+
+@router.message(FeedbackStates.q12)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q12=message.text)
+    await message.answer(
+        "13. Я бы порекомендовал(-а) эту компанию для постоянной работы знакомым.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q13)
+
+
+@router.message(FeedbackStates.q13)
+async def feedback_q2(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q13=message.text)
+    await message.answer(
+        "14. Я готов(-а) и буду в дальнейшем рассматривать возможность бронирования смен.\nОцените от 1 до 10:")
+    await state.set_state(FeedbackStates.q14)
+
+
+@router.message(FeedbackStates.q14)
+async def feedback_q14(message: types.Message, state: FSMContext):
+    if not message.text.isdigit() or not (1 <= int(message.text) <= 10):
+        await message.answer("Введите число от 1 до 10.")
+        return
+    await state.update_data(q14=message.text)
+
+    data = await state.get_data()
+    booking_id = data.get('feedback_booking_id')
+
+    session = SessionLocal()
+    try:
+        feedback = Feedback(
+            booking_id=booking_id,
+            q1=int(data['q1']), q2=int(data['q2']), q3=int(data['q3']),
+            q4=int(data['q4']), q5=int(data['q5']), q6=int(data['q6']),
+            q7=int(data['q7']), q8=int(data['q8']), q9=int(data['q9']),
+            q10=int(data['q10']), q11=int(data['q11']), q12=int(data['q12']),
+            q13=int(data['q13']), q14=int(data['q14'])
+        )
+        session.add(feedback)
+        session.commit()
+        await message.answer("✅ Спасибо за обратную связь!")
+    except Exception as e:
+        session.rollback()
+        logger.error(f"Ошибка сохранения отзыва: {e}")
+        await message.answer("❌ Ошибка при сохранении. Спасибо за участие!")
+    finally:
+        session.close()
+        await state.clear()
+
+
+@router.callback_query(F.data == "change_full_name")
+async def change_full_name(callback: types.CallbackQuery, state: FSMContext):
+    """Изменение ФИО при бронировании"""
+    await callback.message.edit_text(
+        "Введите ваше ФИО в формате: Фамилия И.И. (например: Иванов А.А.)",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 Отмена", callback_data="schedule")]
+        ])
+    )
+    await state.set_state(BookingStates.waiting_for_full_name)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("confirm_cancel_"))
+async def confirm_cancel_booking(callback: types.CallbackQuery):
+    """Подтверждение отмены брони (будет обработано в существующем cancel_booking)"""
+    booking_id = int(callback.data.split("_")[-1])
+    # Перенаправляем на существующий обработчик
+    await cancel_booking(callback)
+
+
+@router.callback_query(F.data.startswith("start_feedback_"))
+async def start_feedback(callback: types.CallbackQuery, state: FSMContext):
+    """Начало опроса по callback от планировщика"""
+    booking_id = int(callback.data.split("_")[2])
+
+    await state.update_data(feedback_booking_id=booking_id)
+    await callback.message.edit_text(
+        "📝 *Анонимный опрос после смены*\n\n"
+        "1. До меня довели правила трудового распорядка, обязанности и требования.\n\n"
+        "Оцените по шкале от 1 до 10:",
+        parse_mode="Markdown"
+    )
+    await state.set_state(FeedbackStates.q1)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("view_files_"))
+async def view_shift_files(callback: types.CallbackQuery):
+    """Просмотр файлов смены"""
+    shift_id = int(callback.data.split("_")[-1])
+
+    session = SessionLocal()
+    try:
+        shift_files = session.query(ShiftFile).filter(ShiftFile.shift_id == shift_id).all()
+        shift = session.query(Shift).filter(Shift.id == shift_id).first()
+
+        if not shift_files:
+            await callback.answer("📭 Для этой смены нет файлов", show_alert=True)
+            return
+
+        await callback.message.answer(
+            f"📎 Файлы для смены {shift.date} ({'день' if shift.shift_type == 'day' else 'ночь'}):")
+
+        for file in shift_files:
+            try:
+                if file.file_type == 'pdf':
+                    await callback.bot.send_document(
+                        chat_id=callback.from_user.id,
+                        document=types.FSInputFile(file.file_path),
+                        caption=f"📄 {file.file_name}"
+                    )
+                elif file.file_type == 'video':
+                    await callback.bot.send_video(
+                        chat_id=callback.from_user.id,
+                        video=types.FSInputFile(file.file_path),
+                        caption=f"🎥 {file.file_name}"
+                    )
+            except Exception as e:
+                logger.error(f"Ошибка отправки файла {file.file_name}: {e}")
+                await callback.message.answer(f"❌ Не удалось отправить файл: {file.file_name}")
+
+        await callback.answer()
+
+    finally:
+        session.close()
+
+
+-------------------------------------------------------------------------------------------------------------------------------------------
+
+# bot\keyboards\admin.py
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+
+def get_admin_menu():
+    """Главное меню администратора"""
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Добавить смену", callback_data="admin_add_shift")],
+        [InlineKeyboardButton(text="✏️ Редактировать смену", callback_data="admin_edit_shift")],
+        [InlineKeyboardButton(text="📊 Управление очередью", callback_data="admin_queue_management")],
+        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="admin_settings")],
+        [InlineKeyboardButton(text="📤 Экспорт CSV", callback_data="admin_export_csv")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="main_menu")]
+    ])
+    return keyboard
+
+
+def get_admin_settings_menu():
+    """Меню настроек администратора"""
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⏰ Время напоминания", callback_data="admin_set_reminder_hours")],
+        [InlineKeyboardButton(text="⏳ Мин. время до отмены", callback_data="admin_set_min_cancel_hours")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+    ])
+    return keyboard
+
+
+def get_shift_list_keyboard(shifts, page=1, per_page=7):
+    """Клавиатура списка смен с пагинацией"""
+    keyboard = []
+
+    # Показываем смены постранично
+    start_idx = (page - 1) * per_page
+    end_idx = start_idx + per_page
+    paginated_shifts = shifts[start_idx:end_idx]
+
+    for shift in paginated_shifts:
+        shift_type_ru = "День" if shift.shift_type == "day" else "Ночь"
+        status = "✅" if shift.available_slots > 0 else "❌"
+        button_text = f"{shift.date} ({shift_type_ru}) {status} {shift.available_slots}/{shift.max_slots}"
+
+        keyboard.append([InlineKeyboardButton(
+            text=button_text,
+            callback_data=f"admin_shift_{shift.id}"
+        )])
+
+    # Навигация по страницам
+    pagination = []
+    total_pages = (len(shifts) + per_page - 1) // per_page
+
+    if page > 1:
+        pagination.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"admin_shifts_page_{page - 1}"))
+
+    if total_pages > 1:
+        pagination.append(InlineKeyboardButton(text=f"{page}/{total_pages}", callback_data="no_action"))
+
+    if page < total_pages:
+        pagination.append(InlineKeyboardButton(text="Вперед ➡️", callback_data=f"admin_shifts_page_{page + 1}"))
+
+    if pagination:
+        keyboard.append(pagination)
+
+    keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")])
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+def get_shift_actions_keyboard(shift_id):
+    """Клавиатура действий с конкретной сменой"""
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✏️ Редактировать места", callback_data=f"admin_edit_shift_{shift_id}")],
+        [InlineKeyboardButton(text="📁 Загрузить файлы", callback_data=f"admin_upload_files_{shift_id}")],
+        [InlineKeyboardButton(text="🗑️ Удалить смену", callback_data=f"admin_delete_shift_{shift_id}")],
+        [InlineKeyboardButton(text="🔙 Назад к списку", callback_data="admin_edit_shift")]
+    ])
+    return keyboard
+
+
+def get_queue_management_keyboard():
+    """Меню управления очередью - ТОЛЬКО просмотр"""
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📋 Просмотр очереди", callback_data="admin_view_queue")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_menu")]
+    ])
+    return keyboard
+
+
+def get_queue_view_keyboard():
+    """Клавиатура при просмотре очереди - ТОЛЬКО очистка и назад"""
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🗑️ Очистить всю очередь", callback_data="admin_clear_queue_confirm")],
+        [InlineKeyboardButton(text="🔙 Назад", callback_data="admin_queue_management")]
+    ])
+    return keyboard
+
+
+def get_confirmation_keyboard(action: str, target_id: int = None):
+    """Клавиатура подтверждения для опасных действий"""
+    callback_data = f"confirm_{action}" if target_id is None else f"confirm_{action}_{target_id}"
+    cancel_data = f"cancel_{action}" if target_id is None else f"cancel_{action}_{target_id}"
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Да, очистить очередь", callback_data=callback_data)],
+        [InlineKeyboardButton(text="❌ Нет, отмена", callback_data=cancel_data)]
+    ])
+    return keyboard
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+# bot\keyboards\user.py
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from datetime import datetime, timedelta
+
+
+def get_main_menu():
+    """Главное меню пользователя"""
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📅 Расписание", callback_data="schedule")],
+        [InlineKeyboardButton(text="🔍 Мои брони", callback_data="my_bookings")],
+        [InlineKeyboardButton(text="📋 Моя очередь", callback_data="show_my_queue")]
+    ])
+    return keyboard
+
+
+def get_schedule_keyboard():
+    """Клавиатура с календарем на 28 дней"""
+    today = datetime.now().date() + timedelta(days=1)  # Используем только дату без времени
+    keyboard = []
+
+    # Разбиваем на 4 недели по 7 дней
+    for week in range(4):
+        week_buttons = []
+        for day in range(7):
+            date = today + timedelta(days=week * 7 + day)
+            # Выделяем сегодняшнюю дату
+            day_text = date.strftime("%d.%m")
+            if date == today:
+                day_text = f"{day_text}"
+
+            week_buttons.append(InlineKeyboardButton(
+                text=day_text,
+                callback_data=f"date_{date.strftime('%Y-%m-%d')}"
+            ))
+        keyboard.append(week_buttons)
+
+    # Кнопка назад
+    keyboard.append([InlineKeyboardButton(text="🔙 Назад в меню", callback_data="main_menu")])
+
+    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+def get_shifts_for_date(date_str):
+    """Клавиатура выбора смены для конкретной даты"""
+    try:
+        date_obj = datetime.strptime(date_str, '%Y-%m-%d').date()
+        tomorrow = datetime.now().date() + timedelta(days=1)
+
+        # Если дата раньше завтрашнего дня, показываем сообщение
+        if date_obj < tomorrow:
+            return InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="❌ Нельзя бронировать на прошедшие даты", callback_data="no_action")],
+                [InlineKeyboardButton(text="🔙 Выбрать другую дату", callback_data="schedule")]
+            ])
+
+    except ValueError:
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 Выбрать другую дату", callback_data="schedule")]
+        ])
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="☀️ Дневная смена", callback_data=f"shift_day_{date_str}"),
+            InlineKeyboardButton(text="🌙 Ночная смена", callback_data=f"shift_night_{date_str}")
+        ],
+        [InlineKeyboardButton(text="🔙 Выбрать другую дату", callback_data="schedule")]
+    ])
+    return keyboard
+
+
+def get_confirm_booking_keyboard(shift_id, shift_type, date_str):
+    """Клавиатура подтверждения бронирования"""
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Подтвердить бронирование",
+                              callback_data=f"confirm_booking_{shift_id}_{shift_type}_{date_str}")],
+        [InlineKeyboardButton(text="✏️ Изменить ФИО", callback_data="change_full_name")],
+        [InlineKeyboardButton(text="❌ Отменить", callback_data="schedule")]
+    ])
+    return keyboard
+
+
+def get_my_bookings_keyboard(bookings):
+    """Клавиатура списка броней пользователя"""
+    if not bookings:
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📅 Посмотреть расписание", callback_data="schedule")],
+            [InlineKeyboardButton(text="🔙 Назад в меню", callback_data="main_menu")]
+        ])
+
+    buttons = []
+    for booking in bookings:
+        shift_type_ru = "День" if booking.shift.shift_type == "day" else "Ночь"
+        status = "✅" if booking.status == 'active' else "❌"
+        button_text = f"{booking.shift.date} ({shift_type_ru}) {status}"
+
+        # Ограничиваем длину текста для Telegram
+        if len(button_text) > 30:
+            button_text = f"{booking.shift.date} {shift_type_ru} {status}"
+
+        buttons.append([InlineKeyboardButton(
+            text=button_text,
+            callback_data=f"booking_{booking.id}"
+        )])
+
+    buttons.append([InlineKeyboardButton(text="🔙 Назад в меню", callback_data="main_menu")])
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_booking_actions_keyboard(booking_id):
+    """Клавиатура действий с конкретной бронью"""
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отменить бронь", callback_data=f"cancel_booking_{booking_id}")],
+        [InlineKeyboardButton(text="📋 Назад к списку", callback_data="my_bookings")],
+        [InlineKeyboardButton(text="🏠 В главное меню", callback_data="main_menu")]
+    ])
+    return keyboard
+
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+
+# bot\services\scheduler.py
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+from datetime import datetime, timedelta, date
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import FSInputFile
+from aiogram import Bot
+from sqlalchemy import func
+from database.db_session import SessionLocal
+from database.models import Shift, Booking, Queue, ShiftFile
+from bot.services.utils import get_remaining_time_to_shift, get_telegram_id_by_full_name
+from bot.handlers.admin import ADMIN_IDS
+import logging
+import os
+import shutil
+
+logger = logging.getLogger(__name__)
+
+
+class SchedulerService:
+    def __init__(self, bot: Bot):
+        self.scheduler = AsyncIOScheduler()
+        self.bot = bot
+
+    def start(self):
+        """Запуск планировщика и добавление фоновых задач"""
+        # Проверка очереди каждые 5 минут
+        self.scheduler.add_job(
+            self.check_queue,
+            'interval',
+            minutes=5,
+            id='check_queue',
+            max_instances=3
+        )
+
+        # Отправка напоминаний раз в час
+        self.scheduler.add_job(
+            self.send_reminders,
+            'interval',
+            hours=1,
+            id='send_reminders',
+            max_instances=3
+        )
+
+        # Ежедневная сводка в 10:00
+        self.scheduler.add_job(
+            self.send_daily_summary,
+            CronTrigger(hour=10, minute=0),
+            id='send_daily_summary'
+        )
+
+        # Завершение броней после окончания смены (каждые 6 часов)
+        self.scheduler.add_job(
+            self.complete_past_bookings,
+            'interval',
+            hours=6,
+            id='complete_past_bookings'
+        )
+
+        # Запрос на опрос через 24 часа после смены
+        self.scheduler.add_job(
+            self.request_feedback_forms,
+            'interval',
+            hours=1,
+            id='request_feedback_forms',
+            max_instances=3
+        )
+
+        # Оценка от руководителя через 12 часов после смены (раз в час)
+        self.scheduler.add_job(
+            self.send_rating_forms,
+            'interval',
+            hours=1,
+            id='send_rating_forms',
+            max_instances=3
+        )
+
+        # Еженедельный бэкап базы данных (по понедельникам в 02:00)
+        self.scheduler.add_job(
+            self.create_backup,
+            CronTrigger(day_of_week='mon', hour=2, minute=0),
+            id='create_weekly_backup'
+        )
+
+        # Запуск планировщика
+        self.scheduler.start()
+        logger.info("Scheduler started and all jobs added.")
+
+    def stop(self):
+        """Остановка планировщика"""
+        self.scheduler.shutdown()
+        logger.info("🛑 Планировщик остановлен")
+
+    async def check_queue(self):
+        """Проверка очереди каждые 5 минут"""
+        session = SessionLocal()
+        try:
+            shifts_with_queue = session.query(Shift).join(Queue).filter(Shift.available_slots > 0).distinct().all()
+            for shift in shifts_with_queue:
+                next_in_queue = session.query(Queue).filter(
+                    Queue.shift_id == shift.id,
+                    Queue.notified == False
+                ).order_by(Queue.position).first()
+
+                if next_in_queue:
+                    kb = InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"confirm_queue_{next_in_queue.id}")],
+                        [InlineKeyboardButton(text="❌ Отказаться", callback_data=f"decline_queue_{next_in_queue.id}")]
+                    ])
+                    await self.bot.send_message(
+                        next_in_queue.user.telegram_id,
+                        f"Свободно место на {shift.date} ({'день' if shift.shift_type == 'day' else 'ночь'}). "
+                        "Подтвердите бронирование в течение 1 часа:",
+                        reply_markup=kb
+                    )
+                    next_in_queue.notified = True
+                    next_in_queue.reservation_time = datetime.now() + timedelta(hours=1)
+                    session.commit()
+        except Exception as e:
+            logger.error(f"Ошибка при проверке очереди: {e}")
+        finally:
+            session.close()
+
+    async def send_reminders(self):
+        """Отправка напоминаний перед сменой с файлами"""
+        session = SessionLocal()
+        try:
+            reminder_hours = int(os.getenv('REMINDER_HOURS', 24))
+            bookings = session.query(Booking).join(Shift).filter(Booking.status == 'active').all()
+
+            for booking in bookings:
+                remaining = get_remaining_time_to_shift(booking.shift.date, booking.shift.shift_type)
+                if 0 < remaining.total_seconds() / 3600 <= reminder_hours:
+                    msg = (
+                        f"🔔 Напоминание!\n\n"
+                        f"Дата: {booking.shift.date}\n"
+                        f"Смена: {'День' if booking.shift.shift_type == 'day' else 'Ночь'}\n"
+                        f"Цех: {booking.shift.workshop}\n"
+                        f"Руководитель: {booking.shift.supervisor}"
+                    )
+                    await self.bot.send_message(booking.user.telegram_id, msg)
+
+                    # ДОБАВЛЕНО: Отправка прикрепленных файлов
+                    shift_files = session.query(ShiftFile).filter(ShiftFile.shift_id == booking.shift_id).all()
+
+                    if shift_files:
+                        await self.bot.send_message(
+                            booking.user.telegram_id,
+                            "📎 Прикрепленные материалы к смене:"
+                        )
+
+                        # Отправляем PDF файлы
+                        pdf_files = [f for f in shift_files if f.file_type == 'pdf']
+                        for file in pdf_files:
+                            try:
+                                if os.path.exists(file.file_path):
+                                    await self.bot.send_document(
+                                        chat_id=booking.user.telegram_id,
+                                        document=FSInputFile(file.file_path),  # БЕЗ types.
+                                        caption=f"📄 {file.file_name}"
+                                    )
+                                else:
+                                    logger.warning(f"Файл не найден: {file.file_path}")
+                            except Exception as e:
+                                logger.error(f"Ошибка отправки PDF {file.file_name}: {e}")
+
+                        # Отправляем видео файлы
+                        video_files = [f for f in shift_files if f.file_type == 'video']
+                        for file in video_files:
+                            try:
+                                if os.path.exists(file.file_path):
+                                    await self.bot.send_video(
+                                        chat_id=booking.user.telegram_id,
+                                        video=FSInputFile(file.file_path),  # БЕЗ types.
+                                        caption=f"🎥 {file.file_name}"
+                                    )
+                                else:
+                                    logger.warning(f"Файл не найден: {file.file_path}")
+                            except Exception as e:
+                                logger.error(f"Ошибка отправки видео {file.file_name}: {e}")
+
+        except Exception as e:
+            logger.error(f"Ошибка при отправке напоминаний: {e}")
+        finally:
+            session.close()
+
+    async def request_feedback_forms(self):
+        """Запрос на опрос сотрудникам, чья смена закончилась 24 часа назад"""
+        now = datetime.now()
+        target_date = (now - timedelta(hours=24)).strftime('%Y-%m-%d')
+
+        session = SessionLocal()
+        try:
+            bookings = session.query(Booking).join(Shift).filter(
+                Booking.status == 'active',
+                Shift.date == target_date
+            ).all()
+
+            for booking in bookings:
+                try:
+                    # Отправляем сообщение с кнопкой для начала опроса
+                    kb = InlineKeyboardMarkup(inline_keyboard=[
+                        [InlineKeyboardButton(text="📝 Пройти опрос", callback_data=f"start_feedback_{booking.id}")]
+                    ])
+
+                    await self.bot.send_message(
+                        booking.user.telegram_id,
+                        "📝 *Анонимный опрос после смены*\n\n"
+                        f"Вы работали {target_date}. Пожалуйста, пройдите опрос о вашем опыте работы.",
+                        parse_mode="Markdown",
+                        reply_markup=kb
+                    )
+                except Exception as e:
+                    logger.error(f"Не удалось отправить запрос на опрос {booking.user.telegram_id}: {e}")
+        except Exception as e:
+            logger.error(f"Ошибка при подготовке запросов на опрос: {e}")
+        finally:
+            session.close()
+
+    async def send_rating_forms(self):
+        """Отправить форму оценки каждому сотруднику отдельным сообщением"""
+        now = datetime.now()
+        target_date = (now - timedelta(hours=12)).strftime('%Y-%m-%d')
+
+        session = SessionLocal()
+        try:
+            shifts = session.query(Shift).filter(Shift.date == target_date).all()
+
+            for shift in shifts:
+                supervisor_id = get_telegram_id_by_full_name(shift.supervisor)
+                if not supervisor_id:
+                    logger.warning(f"Не найден пользователь для руководителя: {shift.supervisor}")
+                    continue
+
+                bookings = session.query(Booking).filter(Booking.shift_id == shift.id).all()
+                if not bookings:
+                    continue
+
+                for booking in bookings:
+                    try:
+                        kb = InlineKeyboardMarkup(inline_keyboard=[
+                            [
+                                InlineKeyboardButton(text="1", callback_data=f"rate_{booking.id}_1"),
+                                InlineKeyboardButton(text="3", callback_data=f"rate_{booking.id}_3"),
+                                InlineKeyboardButton(text="5", callback_data=f"rate_{booking.id}_5"),
+                                InlineKeyboardButton(text="7", callback_data=f"rate_{booking.id}_7"),
+                                InlineKeyboardButton(text="10", callback_data=f"rate_{booking.id}_10")
+                            ]
+                        ])
+                        await self.bot.send_message(
+                            supervisor_id,
+                            f"📊 Оцените сотрудника:\n\n"
+                            f"ФИО: {booking.full_name}\n"
+                            f"Смена: {shift.date} ({'День' if shift.shift_type == 'day' else 'Ночь'})\n"
+                            f"Цех: {shift.workshop}\n\n"
+                            f"Поставьте оценку по шкале от 1 до 10:",
+                            reply_markup=kb
+                        )
+                    except Exception as e:
+                        logger.error(f"Не удалось отправить оценку {booking.full_name}: {e}")
+
+        except Exception as e:
+            logger.error(f"Ошибка при отправке форм оценки: {e}")
+        finally:
+            session.close()
+
+    async def send_daily_summary(self):
+        """Ежедневная сводка в 10:00"""
+        now = datetime.now()
+        yesterday = (now - timedelta(days=1)).strftime('%Y-%m-%d')
+
+        session = SessionLocal()
+        try:
+            new_bookings = session.query(Booking).filter(
+                func.date(Booking.booking_time) == yesterday
+            ).count()
+
+            cancelled = session.query(Booking).filter(
+                Booking.status == 'cancelled',
+                func.date(Booking.updated_at) == yesterday
+            ).count()
+
+            text = (
+                f"📊 *Ежедневная сводка* ({yesterday})\n\n"
+                f"🆕 Новые брони: {new_bookings}\n"
+                f"❌ Отмены: {cancelled}"
+            )
+
+            for admin_id in ADMIN_IDS:
+                try:
+                    await self.bot.send_message(admin_id, text, parse_mode="Markdown")
+                except Exception as e:
+                    logger.error(f"Не удалось отправить сводку {admin_id}: {e}")
+        except Exception as e:
+            logger.error(f"Ошибка при формировании ежедневной сводки: {e}")
+        finally:
+            session.close()
+
+    async def complete_past_bookings(self):
+        """Установка статуса 'completed' для броней на прошедшие смены"""
+        today = date.today()
+        session = SessionLocal()
+        try:
+            past_bookings = session.query(Booking).join(Shift).filter(
+                Booking.status == 'active',
+                Shift.date < today
+            ).all()
+
+            updated_count = 0
+            for booking in past_bookings:
+                booking.status = 'completed'
+                session.add(booking)
+                updated_count += 1
+
+            if updated_count > 0:
+                session.commit()
+                logger.info(f"✅ Успешно завершено {updated_count} бронирований со статусом 'completed'")
+            else:
+                logger.info("ℹ️ Нет активных броней на прошедшие смены")
+
+        except Exception as e:
+            session.rollback()
+            logger.error(f"Ошибка при завершении броней: {e}", exc_info=True)
+        finally:
+            session.close()
+
+    async def create_backup(self):
+        """Создание еженедельной резервной копии БД"""
+        try:
+            os.makedirs('backups', exist_ok=True)
+            backup_path = f'backups/backup_{datetime.now().strftime("%Y-%m-%d_%H-%M")}.db'
+            shutil.copy('shift_booking_bot.db', backup_path)
+            logger.info(f"✅ Еженедельный бэкап создан: {backup_path}")
+        except Exception as e:
+            logger.error(f"❌ Ошибка при создании резервной копии: {e}")
+
+
+def create_manual_backup():
+    """Создание ручной резервной копии БД с возвратом пути"""
+    try:
+        os.makedirs('backups', exist_ok=True)
+        backup_path = f'backups/backup_{datetime.now().strftime("%Y-%m-%d_%H-%M-%S")}.db'
+        shutil.copy('shift_booking_bot.db', backup_path)
+        logger.info(f"✅ Ручной бэкап создан: {backup_path}")
+        return backup_path
+    except Exception as e:
+        logger.error(f"❌ Ошибка при создании ручного бэкапа: {e}")
+        return None
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+# bot\services\utils.py
+from datetime import datetime, timedelta
+import re
+from database.models import User, Shift, Booking
+from sqlalchemy.orm import sessionmaker
+from database.db_session import engine
+import logging
+
+logger = logging.getLogger(__name__)
+
+SessionLocal = sessionmaker(bind=engine)
+
+
+def validate_full_name(full_name: str) -> bool:
+    """
+    Проверяет, соответствует ли ФИО формату: Фамилия И.И.
+    Пример: Иванов А.А.
+    Только кириллица, обязательны точки после инициалов.
+    """
+    pattern = r'^[А-Яа-яЁё]+ [А-Яа-яЁё]\.[А-Яа-яЁё]\.$'
+    return bool(re.match(pattern, full_name))
+
+
+# def get_shifts_for_next_28_days():
+#     today = datetime.now()
+#     return [(today + timedelta(days=i)).strftime('%Y-%m-%d') for i in range(28)]
+
+
+# def format_shift_time(shift_type: str) -> str:
+#     return "с 08:00 до 20:00" if shift_type == 'day' else "с 20:00 до 08:00"
+
+
+def get_remaining_time_to_shift(shift_date: str, shift_type: str) -> timedelta:
+    """
+    Возвращает оставшееся время до начала смены.
+    Для ночных смен добавляет один день, если текущая дата совпадает.
+    """
+    time_str = '08:00' if shift_type == 'day' else '20:00'
+    shift_datetime = datetime.strptime(f"{shift_date} {time_str}", '%Y-%m-%d %H:%M')
+
+    if shift_type == 'night' and shift_datetime.date() == datetime.now().date():
+        shift_datetime += timedelta(days=1)
+
+    return shift_datetime - datetime.now()
+
+
+def check_consecutive_days(user_id: int, date_str: str, shift_type: str, session) -> bool:
+    """
+    Проверяет, нарушает ли бронирование правило «максимум 2 дня подряд».
+    Возвращает True, если бронировать можно.
+    """
+    target_date = datetime.strptime(date_str, '%Y-%m-%d')
+    user_bookings = session.query(Booking).join(Shift).filter(
+        Booking.user_id == user_id,
+        Booking.status == 'active'
+    ).all()
+
+    prev_date = (target_date - timedelta(days=1)).strftime('%Y-%m-%d')
+    next_date = (target_date + timedelta(days=1)).strftime('%Y-%m-%d')
+
+    prev_night = any(b for b in user_bookings if b.shift.date == prev_date and b.shift.shift_type == 'night')
+    next_day = any(b for b in user_bookings if b.shift.date == next_date and b.shift.shift_type == 'day')
+    current_day = any(b for b in user_bookings if b.shift.date == date_str and b.shift.shift_type == 'day')
+    current_night = any(b for b in user_bookings if b.shift.date == date_str and b.shift.shift_type == 'night')
+
+    # Нельзя бронировать ночь, если:
+    # - завтра день
+    # - или сегодня день
+    if shift_type == 'night':
+        if next_day or current_day:
+            return False
+
+    # Нельзя бронировать день, если:
+    # - вчера была ночь
+    # - или сегодня ночь
+    if shift_type == 'day':
+        if prev_night or current_night:
+            return False
+
+    return True
+
+
+def get_telegram_id_by_full_name(full_name: str) -> int | None:
+    """
+    Получает telegram_id пользователя по его полному имени.
+    Используется для отправки оценок руководителям.
+    Возвращает int или None если пользователь не найден.
+    """
+    session = SessionLocal()
+    try:
+        # Используем and_ для безопасного сравнения с учетом возможного NULL
+        from sqlalchemy import and_
+        user = session.query(User).filter(
+            and_(
+                User.full_name.isnot(None),
+                User.full_name == full_name
+            )
+        ).first()
+        return user.telegram_id if user else None
+    except Exception as e:
+        logger.error(f"Ошибка при поиске пользователя: {e}")
+        return None
+    finally:
+        session.close()
+
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+
+#bot/states/user.py
+from aiogram.fsm.state import State, StatesGroup
+
+
+class BookingStates(StatesGroup):
+    """Состояния процесса бронирования смены"""
+    waiting_for_full_name = State()
+    confirming_booking = State()
+
+
+class AdminStates(StatesGroup):
+    """Состояния админ-панели"""
+    waiting_for_date = State()
+    waiting_for_shift_type = State()
+    waiting_for_max_slots = State()
+    waiting_for_workshop = State()
+    waiting_for_supervisor = State()
+    waiting_for_shift_edit = State()
+    waiting_for_bulk_dates = State()
+    waiting_for_bulk_shift_type = State()
+    waiting_for_bulk_max_slots = State()
+    waiting_for_bulk_workshop = State()
+    waiting_for_bulk_supervisor = State()
+    waiting_for_file_upload = State()
+    waiting_for_reminder_hours = State()
+    waiting_for_min_cancel_hours = State()
+    waiting_for_supervisor_ids = State()
+
+
+class FeedbackStates(StatesGroup):
+    """Состояния процесса обратной связи после смены"""
+    q1 = State()
+    q2 = State()
+    q3 = State()
+    q4 = State()
+    q5 = State()
+    q6 = State()
+    q7 = State()
+    q8 = State()
+    q9 = State()
+    q10 = State()
+    q11 = State()
+    q12 = State()
+    q13 = State()
+    q14 = State()
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+# bot\main.py
+import os
+import logging
+from aiogram import Bot, Dispatcher
+from bot.handlers import admin, user
+from bot.services.scheduler import SchedulerService
+
+logger = logging.getLogger(__name__)
+
+# Создание бота и диспетчера
+bot = Bot(token=os.getenv("BOT_TOKEN"))
+dp = Dispatcher()
+dp.include_router(user.router)
+dp.include_router(admin.router)
+
+scheduler_service = None
+
+
+async def shutdown():
+    """Корректное завершение работы"""
+    logger.info("🛑 Остановка бота...")
+
+    global scheduler_service
+    if scheduler_service is not None and hasattr(scheduler_service, 'stop'):
+        scheduler_service.stop()
+        logger.info("✅ Планировщик остановлен")
+
+    await bot.session.close()
+    logger.info("✅ Сессия бота закрыта")
+
+
+async def main_bot():
+    """Запуск бота и планировщика"""
+    global scheduler_service
+
+    logger.info("🚀 Запуск Telegram бота...")
+
+    # Запуск планировщика
+    scheduler_service = SchedulerService(bot)
+    scheduler_service.start()
+
+    # Уведомление о запуске
+    support_chat_id = os.getenv("SUPPORT_CHAT_ID")
+    if support_chat_id:
+        try:
+            await bot.send_message(int(support_chat_id), "✅ Бот запущен!")
+        except Exception as e:
+            logger.error(f"Ошибка отправки уведомления: {e}")
+
+    logger.info("✅ Бот запущен. Ожидание обновлений...")
+
+    try:
+        await dp.start_polling(bot)
+    except KeyboardInterrupt:
+        logger.info("⚠️ Получен сигнал остановки...")
+    except Exception as e:
+        logger.error(f"❌ Критическая ошибка: {e}")
+    finally:
+        await shutdown()
+        logger.info("🛑 Бот полностью остановлен.")
+
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+#database/db_session.py
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from database.models import Base
+import os
+
+# Получаем путь к БД из .env или используем значение по умолчанию
+DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///./shift_booking_bot.db')
+
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+def init_db():
+    Base.metadata.create_all(bind=engine)
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+# database/models.py
+from datetime import datetime, timezone
+from sqlalchemy import Column, Integer, String, DateTime, Boolean, ForeignKey, Date
+from sqlalchemy.orm import relationship, declarative_base
+
+Base = declarative_base()
+
+
+class User(Base):
+    __tablename__ = 'users'
+    id = Column(Integer, primary_key=True)
+    telegram_id = Column(Integer, unique=True, nullable=False)
+    full_name = Column(String(100), nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class Shift(Base):
+    __tablename__ = 'shifts'
+    id = Column(Integer, primary_key=True)
+    date = Column(Date, nullable=False)
+    shift_type = Column(String(10), nullable=False)
+    max_slots = Column(Integer, default=10)
+    available_slots = Column(Integer, default=10)
+    workshop = Column(String(100), nullable=False)
+    supervisor = Column(String(100), nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class Booking(Base):
+    __tablename__ = 'bookings'
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id'), nullable=False)
+    shift_id = Column(Integer, ForeignKey('shifts.id'), nullable=False)
+    full_name = Column(String(100), nullable=False)
+    status = Column(String(20), default='active')  # active, cancelled, completed
+    booking_time = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime, default=lambda: datetime.now(timezone.utc),
+                        onupdate=lambda: datetime.now(timezone.utc))
+
+    user = relationship("User")
+    shift = relationship("Shift")
+
+
+class Queue(Base):
+    __tablename__ = 'queue'
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id'), nullable=False)
+    shift_id = Column(Integer, ForeignKey('shifts.id'), nullable=False)
+    position = Column(Integer, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+    notified = Column(Boolean, default=False)
+    reservation_time = Column(DateTime, nullable=True)
+    user = relationship("User")
+    shift = relationship("Shift")
+
+
+class Feedback(Base):
+    __tablename__ = 'feedbacks'
+    id = Column(Integer, primary_key=True)
+    booking_id = Column(Integer, ForeignKey('bookings.id'), nullable=False)
+    q1 = Column(Integer, nullable=True)
+    q2 = Column(Integer, nullable=True)
+    q3 = Column(Integer, nullable=True)
+    q4 = Column(Integer, nullable=True)
+    q5 = Column(Integer, nullable=True)
+    q6 = Column(Integer, nullable=True)
+    q7 = Column(Integer, nullable=True)
+    q8 = Column(Integer, nullable=True)
+    q9 = Column(Integer, nullable=True)
+    q10 = Column(Integer, nullable=True)
+    q11 = Column(Integer, nullable=True)
+    q12 = Column(Integer, nullable=True)
+    q13 = Column(Integer, nullable=True)
+    q14 = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class Rating(Base):
+    __tablename__ = 'ratings'
+    id = Column(Integer, primary_key=True)
+    booking_id = Column(Integer, ForeignKey('bookings.id'), nullable=False)
+    worker_id = Column(Integer, ForeignKey('users.id'), nullable=False)
+    supervisor_id = Column(Integer, nullable=False)
+    rating_value = Column(Integer, nullable=False)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class ShiftFile(Base):
+    __tablename__ = 'shift_files'
+    id = Column(Integer, primary_key=True)
+    shift_id = Column(Integer, ForeignKey('shifts.id'), nullable=False)
+    file_type = Column(String(10), nullable=False)  # 'pdf' или 'video'
+    file_id = Column(String(255), nullable=True)  # Telegram file_id (может быть NULL для веб-загрузки)
+    file_name = Column(String(255))  # Оригинальное имя файла
+    file_path = Column(String(512))  # Путь к локальному файлу
+    uploaded_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+# web\app.py
+from datetime import datetime, timedelta
+import sys
+import os
+import logging
+import uuid
+import csv
+from io import StringIO
+from contextlib import contextmanager
+from flask import (Flask, render_template, request,
+                   redirect, url_for, flash, session)
+from sqlalchemy import func
+from werkzeug.utils import secure_filename
+from web.config import Config
+from database.db_session import SessionLocal
+from database.models import User, Shift, Booking, ShiftFile, Feedback, Rating
+from bot.handlers.admin import is_admin
+
+# Добавляем корень проекта в PYTHONPATH
+project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, project_root)
+
+app = Flask(__name__)
+app.config.from_object(Config)
+
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def db_session():
+    """Контекстный менеджер для работы с БД"""
+    session = SessionLocal()
+    try:
+        yield session
+        session.commit()
+    except Exception as e:
+        session.rollback()
+        logger.error(f"Database error: {e}")
+        raise
+    finally:
+        session.close()
+
+
+def login_required(f):
+    """Декоратор для проверки аутентификации администратора"""
+    from functools import wraps
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if not session.get('admin_authenticated'):
+            return redirect(url_for('login', next=request.url))
+        return f(*args, **kwargs)
+
+    return decorated_function
+
+
+def admin_required(f):
+    """Декоратор для проверки прав администратора"""
+    from functools import wraps
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if not session.get('admin_authenticated'):
+            return redirect(url_for('login', next=request.url))
+
+        admin_id = session.get('admin_id')
+        if not is_admin(admin_id):
+            flash('❌ Недостаточно прав для доступа к этой странице.', 'error')
+            return redirect(url_for('index'))
+
+        return f(*args, **kwargs)
+
+    return decorated_function
+
+
+def allowed_file(filename):
+    """Проверка разрешенных расширений файлов"""
+    return '.' in filename and \
+        filename.rsplit('.', 1)[1].lower() in {'pdf', 'mp4', 'mov', 'avi', 'mkv'}
+
+
+def secure_filename_with_uuid(filename):
+    """Генерирует безопасное имя файла с UUID с сохранением расширения"""
+    original_ext = os.path.splitext(filename)[1].lower()
+    safe_base = secure_filename(os.path.splitext(filename)[0])
+    if not safe_base:
+        safe_base = "file"
+    return f"{safe_base}_{uuid.uuid4().hex[:8]}{original_ext}"
+
+
+def get_file_type_and_subfolder(original_filename):
+    """Определяет тип файла и подпапку на основе оригинального имени"""
+    original_ext = os.path.splitext(original_filename)[1].lower()
+    file_type = 'pdf' if original_ext == '.pdf' else 'video'
+    subfolder = 'pdf' if file_type == 'pdf' else 'video'
+    return file_type, subfolder
+
+
+def validate_shift_data(date_str, shift_type, max_slots, workshop, supervisor):
+    """Валидация данных смены"""
+    errors = []
+
+    try:
+        datetime.strptime(date_str, '%Y-%m-%d')
+    except ValueError:
+        errors.append("Неверный формат даты")
+
+    if shift_type not in ['day', 'night']:
+        errors.append("Неверный тип смены")
+
+    if not isinstance(max_slots, int) or max_slots <= 0:
+        errors.append("Количество мест должно быть положительным числом")
+
+    if not workshop or len(workshop.strip()) == 0:
+        errors.append("Название цеха не может быть пустым")
+
+    if not supervisor or len(supervisor.strip()) == 0:
+        errors.append("ФИО руководителя не может быть пустым")
+
+    return errors
+
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    """Страница входа для администратора"""
+    if session.get('admin_authenticated'):
+        return redirect(url_for('shifts'))
+
+    if request.method == 'POST':
+        admin_id = request.form.get('admin_id')
+        next_url = request.form.get('next', url_for('shifts'))
+
+        if is_admin(admin_id):
+            session['admin_authenticated'] = True
+            session['admin_id'] = int(admin_id)
+            flash('✅ Успешный вход в админ-панель!', 'success')
+            return redirect(next_url)
+        else:
+            flash('❌ Доступ запрещён. Неверный Telegram ID или вы не администратор.', 'error')
+
+    next_url = request.args.get('next', url_for('shifts'))
+    return render_template('login.html', next_url=next_url)
+
+
+@app.route('/logout')
+def logout():
+    """Выход из админ-панели"""
+    session.pop('admin_authenticated', None)
+    session.pop('admin_id', None)
+    flash('✅ Вы вышли из админ-панели.', 'success')
+    return redirect(url_for('index'))
+
+
+@app.route('/shifts')
+@admin_required
+def shifts():
+    """Список всех смен"""
+    with db_session() as session_db:
+        shifts = session_db.query(Shift).order_by(Shift.date, Shift.shift_type).all()
+        return render_template('shifts.html', shifts=shifts)
+
+
+@app.route('/shift/new', methods=['GET', 'POST'])
+@admin_required
+def new_shift():
+    """Создание новой смены"""
+    if request.method == 'POST':
+        date_str = request.form.get('date')
+        shift_type = request.form.get('shift_type')
+        max_slots = int(request.form.get('max_slots'))
+        workshop = request.form.get('workshop')
+        supervisor = request.form.get('supervisor')
+
+        # Валидация данных
+        errors = validate_shift_data(date_str, shift_type, max_slots, workshop, supervisor)
+        if errors:
+            for error in errors:
+                flash(f'❌ {error}', 'error')
+            return render_template('shift_form.html', title="Добавить смену")
+
+        with db_session() as session_db:
+            try:
+                # Проверяем, существует ли уже смена на эту дату и тип
+                existing_shift = session_db.query(Shift).filter(
+                    Shift.date == datetime.strptime(date_str, '%Y-%m-%d').date(),
+                    Shift.shift_type == shift_type
+                ).first()
+
+                if existing_shift:
+                    flash('❌ Смена на эту дату и тип уже существует.', 'error')
+                    return render_template('shift_form.html', title="Добавить смену")
+
+                shift = Shift(
+                    date=datetime.strptime(date_str, '%Y-%m-%d').date(),
+                    shift_type=shift_type,
+                    max_slots=max_slots,
+                    available_slots=max_slots,
+                    workshop=workshop.strip(),
+                    supervisor=supervisor.strip()
+                )
+                session_db.add(shift)
+                flash('✅ Смена успешно добавлена!', 'success')
+                return redirect(url_for('shifts'))
+
+            except Exception as e:
+                logger.error(f"Ошибка при добавлении смены: {e}")
+                flash('❌ Ошибка при сохранении смены.', 'error')
+
+    return render_template('shift_form.html', title="Добавить смену")
+
+
+@app.route('/shift/<int:shift_id>/edit', methods=['GET', 'POST'])
+@admin_required
+def edit_shift(shift_id):
+    """Редактирование смены"""
+    with db_session() as session_db:
+        shift = session_db.query(Shift).get(shift_id)
+        if not shift:
+            flash('❌ Смена не найдена.', 'error')
+            return redirect(url_for('shifts'))
+
+        if request.method == 'POST':
+            try:
+                max_slots = int(request.form.get('max_slots'))
+                if max_slots <= 0:
+                    flash('❌ Количество мест должно быть положительным числом.', 'error')
+                    return redirect(url_for('edit_shift', shift_id=shift_id))
+
+                shift.max_slots = max_slots
+                if shift.available_slots > max_slots:
+                    shift.available_slots = max_slots
+
+                flash('✅ Количество мест обновлено!', 'success')
+                return redirect(url_for('shifts'))
+
+            except ValueError:
+                flash('❌ Неверный формат числа.', 'error')
+            except Exception as e:
+                logger.error(f"Ошибка при обновлении смены: {e}")
+                flash('❌ Ошибка при обновлении смены.', 'error')
+
+        shift_data = {
+            'id': shift.id,
+            'date': shift.date,
+            'shift_type': shift.shift_type,
+            'max_slots': shift.max_slots,
+            'workshop': shift.workshop,
+            'supervisor': shift.supervisor
+        }
+        return render_template('shift_form.html', title="Редактировать смену", shift=shift_data)
+
+
+@app.route('/shift/<int:shift_id>/delete')
+@admin_required
+def delete_shift(shift_id):
+    """Удаление смены"""
+    with db_session() as session_db:
+        shift = session_db.query(Shift).get(shift_id)
+        if shift:
+            # Проверяем, есть ли активные брони на эту смену
+            active_bookings = session_db.query(Booking).filter(
+                Booking.shift_id == shift_id,
+                Booking.status == 'active'
+            ).count()
+
+            if active_bookings > 0:
+                flash('❌ Нельзя удалить смену с активными бронями.', 'error')
+            else:
+                session_db.delete(shift)
+                flash('✅ Смена удалена!', 'success')
+        else:
+            flash('❌ Смена не найдена.', 'error')
+
+    return redirect(url_for('shifts'))
+
+
+@app.route('/shift/<int:shift_id>/upload', methods=['GET', 'POST'])
+@admin_required
+def upload_files(shift_id):
+    """Загрузка файлов для смены"""
+    with db_session() as session_db:
+        shift = session_db.query(Shift).get(shift_id)
+        if not shift:
+            flash('❌ Смена не найдена.', 'error')
+            return redirect(url_for('shifts'))
+
+        if request.method == 'POST':
+            if 'file' not in request.files:
+                flash('❌ Файл не выбран.', 'error')
+                return redirect(request.url)
+
+            file = request.files['file']
+            if file.filename == '':
+                flash('❌ Файл не выбран.', 'error')
+                return redirect(request.url)
+
+            if not file or not allowed_file(file.filename):
+                flash('❌ Неподдерживаемый формат файла.', 'error')
+                return redirect(request.url)
+
+            try:
+                file_type, subfolder = get_file_type_and_subfolder(file.filename)
+
+                file_count = session_db.query(ShiftFile).filter(
+                    ShiftFile.shift_id == shift_id,
+                    ShiftFile.file_type == file_type
+                ).count()
+
+                if file_count >= 4:
+                    flash(f'❌ Достигнут лимит файлов для {file_type.upper()} (4 файла).', 'error')
+                    return redirect(request.url)
+
+                safe_filename = secure_filename_with_uuid(file.filename)
+                file_path = os.path.join(app.config['UPLOAD_FOLDER'], subfolder, safe_filename)
+
+                os.makedirs(os.path.dirname(file_path), exist_ok=True)
+                file.save(file_path)
+
+                shift_file = ShiftFile(
+                    shift_id=shift_id,
+                    file_type=file_type,
+                    file_name=safe_filename,
+                    file_path=file_path
+                )
+                session_db.add(shift_file)
+                flash('✅ Файл успешно загружен!', 'success')
+                return redirect(url_for('shifts'))
+
+            except Exception as e:
+                logger.error(f"Ошибка загрузки файла: {e}")
+                flash(f'❌ Ошибка при загрузке файла: {str(e)}', 'error')
+
+        shift_data = {
+            'id': shift.id,
+            'date': shift.date,
+            'shift_type': shift.shift_type,
+            'workshop': shift.workshop,
+            'supervisor': shift.supervisor
+        }
+        return render_template('upload.html', shift=shift_data)
+
+
+@app.route('/export')
+@admin_required
+def export_csv():
+    """Экспорт данных в CSV"""
+    with db_session() as session_db:
+        try:
+            bookings = session_db.query(Booking).join(Shift).join(User).all()
+
+            output = StringIO()
+            writer = csv.writer(output, delimiter=';')
+
+            # Заголовки
+            writer.writerow([
+                'Дата', 'Тип смены', 'Цех', 'Руководитель',
+                'ФИО сотрудника', 'Telegram ID', 'Время бронирования',
+                'Статус', 'Вопрос 1', 'Вопрос 2', 'Вопрос 3',
+                'Вопрос 4', 'Вопрос 5', 'Вопрос 6', 'Вопрос 7',
+                'Вопрос 8', 'Вопрос 9', 'Вопрос 10', 'Вопрос 11',
+                'Вопрос 12', 'Вопрос 13', 'Вопрос 14', 'Оценка'
+            ])
+
+            # Данные
+            for booking in bookings:
+                feedback = session_db.query(Feedback).filter(Feedback.booking_id == booking.id).first()
+                rating = session_db.query(Rating).filter(Rating.booking_id == booking.id).first()
+
+                writer.writerow([
+                    booking.shift.date,
+                    booking.shift.shift_type,
+                    booking.shift.workshop or '',
+                    booking.shift.supervisor or '',
+                    booking.full_name or '',
+                    booking.user.telegram_id or '',
+                    booking.booking_time.strftime('%Y-%m-%d %H:%M:%S') if booking.booking_time else '',
+                    booking.status or '',
+                    getattr(feedback, 'q1', ''),
+                    getattr(feedback, 'q2', ''),
+                    getattr(feedback, 'q3', ''),
+                    getattr(feedback, 'q4', ''),
+                    getattr(feedback, 'q5', ''),
+                    getattr(feedback, 'q6', ''),
+                    getattr(feedback, 'q7', ''),
+                    getattr(feedback, 'q8', ''),
+                    getattr(feedback, 'q9', ''),
+                    getattr(feedback, 'q10', ''),
+                    getattr(feedback, 'q11', ''),
+                    getattr(feedback, 'q12', ''),
+                    getattr(feedback, 'q13', ''),
+                    getattr(feedback, 'q14', ''),
+                    getattr(rating, 'rating_value', '')
+                ])
+
+            csv_data = '\ufeff' + output.getvalue()  # BOM для Excel
+
+            response = app.response_class(
+                csv_data,
+                mimetype='text/csv; charset=utf-8',
+                headers={'Content-Disposition': 'attachment; filename=bookings_export.csv'}
+            )
+            return response
+
+        except Exception as e:
+            logger.error(f"Ошибка при экспорте: {e}")
+            flash('❌ Ошибка при формировании CSV.', 'error')
+            return redirect(url_for('index'))
+
+
+@app.route('/daily_summary')
+@admin_required
+def daily_summary():
+    """Ежедневная сводка"""
+    with db_session() as session_db:
+        try:
+            yesterday = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+
+            new_bookings = session_db.query(Booking).filter(
+                func.date(Booking.booking_time) == yesterday
+            ).count()
+
+            cancelled = session_db.query(Booking).filter(
+                Booking.status == 'cancelled',
+                func.date(Booking.updated_at) == yesterday
+            ).count()
+
+            text = f"📊 Ежедневная сводка ({yesterday})\n\nНовые брони: {new_bookings}\nОтмены: {cancelled}"
+            return render_template('summary.html', summary=text)
+
+        except Exception as e:
+            logger.error(f"Ошибка при формировании сводки: {e}")
+            flash('❌ Ошибка при формировании сводки.', 'error')
+            return redirect(url_for('index'))
+
+
+@app.route('/shifts/bulk_create', methods=['GET', 'POST'])
+@admin_required
+def bulk_create_shifts():
+    """Массовое создание смен по диапазону дат"""
+    if request.method == 'POST':
+        start_date_str = request.form.get('start_date')
+        end_date_str = request.form.get('end_date')
+        shift_types = request.form.getlist('shift_types')
+        max_slots = int(request.form.get('max_slots'))
+        workshop = request.form.get('workshop')
+        supervisor = request.form.get('supervisor')
+
+        try:
+            start_date = datetime.strptime(start_date_str, '%Y-%m-%d').date()
+            end_date = datetime.strptime(end_date_str, '%Y-%m-%d').date()
+
+            created_count = 0
+            with db_session() as session_db:
+                current_date = start_date
+                while current_date <= end_date:
+                    for shift_type in shift_types:
+                        # Проверяем, существует ли уже смена
+                        existing = session_db.query(Shift).filter(
+                            Shift.date == current_date,
+                            Shift.shift_type == shift_type
+                        ).first()
+
+                        if not existing:
+                            shift = Shift(
+                                date=current_date,
+                                shift_type=shift_type,
+                                max_slots=max_slots,
+                                available_slots=max_slots,
+                                workshop=workshop,
+                                supervisor=supervisor
+                            )
+                            session_db.add(shift)
+                            created_count += 1
+
+                    current_date += timedelta(days=1)
+
+            flash(f'✅ Успешно создано {created_count} смен!', 'success')
+            return redirect(url_for('shifts'))
+
+        except Exception as e:
+            logger.error(f"Ошибка массового создания смен: {e}")
+            flash('❌ Ошибка при создании смен', 'error')
+
+    return render_template('bulk_create.html')
+
+
+@app.route('/shifts/import_csv', methods=['POST'])
+@admin_required
+def import_shifts_csv():
+    """Импорт смен из CSV файла"""
+    if 'csv_file' not in request.files:
+        flash('❌ Файл не выбран', 'error')
+        return redirect(url_for('bulk_create_shifts'))
+
+    file = request.files['csv_file']
+    if file.filename == '':
+        flash('❌ Файл не выбран', 'error')
+        return redirect(url_for('bulk_create_shifts'))
+
+    if not file.filename.endswith('.csv'):
+        flash('❌ Поддерживаются только CSV файлы', 'error')
+        return redirect(url_for('bulk_create_shifts'))
+
+    try:
+        import csv
+        from io import TextIOWrapper
+
+        created_count = 0
+        skipped_count = 0
+
+        # Читаем CSV файл
+        csv_file = TextIOWrapper(file.stream, encoding='utf-8')
+        csv_reader = csv.DictReader(csv_file, delimiter=';')
+
+        with db_session() as session_db:
+            for row in csv_reader:
+                try:
+                    # Проверяем обязательные поля
+                    if not all(key in row for key in ['date', 'shift_type', 'max_slots', 'workshop', 'supervisor']):
+                        skipped_count += 1
+                        continue
+
+                    # Проверяем, существует ли уже смена
+                    existing = session_db.query(Shift).filter(
+                        Shift.date == datetime.strptime(row['date'], '%Y-%m-%d').date(),
+                        Shift.shift_type == row['shift_type']
+                    ).first()
+
+                    if existing:
+                        skipped_count += 1
+                        continue
+
+                    # Создаем новую смену
+                    shift = Shift(
+                        date=datetime.strptime(row['date'], '%Y-%m-%d').date(),
+                        shift_type=row['shift_type'],
+                        max_slots=int(row['max_slots']),
+                        available_slots=int(row['max_slots']),
+                        workshop=row['workshop'],
+                        supervisor=row['supervisor']
+                    )
+                    session_db.add(shift)
+                    created_count += 1
+
+                except (ValueError, KeyError) as e:
+                    skipped_count += 1
+                    continue
+
+        if created_count > 0:
+            flash(f'✅ Успешно импортировано {created_count} смен!', 'success')
+        if skipped_count > 0:
+            flash(f'⚠️ Пропущено {skipped_count} записей (дубликаты или ошибки)', 'warning')
+
+        return redirect(url_for('shifts'))
+
+    except Exception as e:
+        logger.error(f"Ошибка импорта CSV: {e}")
+        flash('❌ Ошибка при импорте CSV файла', 'error')
+        return redirect(url_for('bulk_create_shifts'))
+
+
+# if __name__ == "__main__":
+#     app.run(debug=True, host='0.0.0.0', port=5000)
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+# web\config.py
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+class Config:
+    # Безопасность
+    SECRET_KEY = os.getenv('SECRET_KEY', 'dev-secret-key-change-in-production')
+
+    # База данных
+    DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///./shift_booking_bot.db')
+
+    # Загрузка файлов
+    UPLOAD_FOLDER = os.path.join(os.path.dirname(__file__), '..', 'media')
+    MAX_CONTENT_LENGTH = 100 * 1024 * 1024  # 100MB максимальный размер файла
+    ALLOWED_EXTENSIONS = {'pdf', 'mp4', 'mov', 'avi', 'mkv'}
+
+    # Настройки сессии
+    SESSION_PERMANENT = False
+    SESSION_TYPE = 'filesystem'
+
+    # Настройки приложения
+    DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'
+    TESTING = os.getenv('TESTING', 'False').lower() == 'true'
+
+    def __init__(self):
+        """Инициализация и создание необходимых директорий"""
+        self._create_directories()
+
+    def _create_directories(self):
+        """Создание необходимых директорий для файлов"""
+        directories = [
+            self.UPLOAD_FOLDER,
+            os.path.join(self.UPLOAD_FOLDER, 'pdf'),
+            os.path.join(self.UPLOAD_FOLDER, 'video')
+        ]
+
+        for directory in directories:
+            try:
+                os.makedirs(directory, exist_ok=True)
+                # Устанавливаем права доступа (если нужно)
+                if not self.TESTING:
+                    os.chmod(directory, 0o755)
+            except Exception as e:
+                print(f"Warning: Could not create directory {directory}: {e}")
+
+
+class ProductionConfig(Config):
+    """Конфигурация для продакшена"""
+    DEBUG = False
+    TESTING = False
+
+    def __init__(self):
+        super().__init__()
+        # Дополнительные проверки для продакшена
+        if self.SECRET_KEY == 'dev-secret-key-change-in-production':
+            raise ValueError("SECRET_KEY must be set in production environment")
+
+
+class DevelopmentConfig(Config):
+    """Конфигурация для разработки"""
+    DEBUG = True
+    TESTING = False
+
+    def __init__(self):
+        super().__init__()
+        print("🚀 Development mode enabled")
+
+
+class TestingConfig(Config):
+    """Конфигурация для тестирования"""
+    DEBUG = False
+    TESTING = True
+    DATABASE_URL = 'sqlite:///:memory:'  # In-memory база для тестов
+
+    def __init__(self):
+        super().__init__()
+        # Для тестов используем временную директорию
+        import tempfile
+        self.UPLOAD_FOLDER = tempfile.mkdtemp()
+
+
+# Автоматический выбор конфигурации based on environment
+def get_config():
+    """Возвращает соответствующую конфигурацию based on environment"""
+    env = os.getenv('FLASK_ENV', 'development')
+
+    configs = {
+        'production': ProductionConfig,
+        'development': DevelopmentConfig,
+        'testing': TestingConfig
+    }
+
+    config_class = configs.get(env, DevelopmentConfig)
+    return config_class()
+
+
+# Для обратной совместимости
+config = get_config()
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+# logging_config.py
+import logging
+import os
+from logging.handlers import RotatingFileHandler, TimedRotatingFileHandler
+import sys
+
+
+def setup_logging():
+    """Настройка системы логирования для всего приложения"""
+
+    # Создаем логгер
+    logger = logging.getLogger()
+    logger.setLevel(logging.INFO)
+
+    # Очищаем существующие обработчики
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+
+    # Форматтер с временем, уровнем, именем модуля и сообщением
+    formatter = logging.Formatter(
+        '%(asctime)s | %(levelname)-8s | %(name)-25s | %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    )
+
+    # Создаем директорию для логов если не существует
+    log_dir = 'logs'
+    os.makedirs(log_dir, exist_ok=True)
+
+    # === ФАЙЛОВЫЕ ОБРАБОТЧИКИ ===
+
+    # Основной лог-файл с ротацией по размеру (10MB, 5 файлов)
+    file_handler = RotatingFileHandler(
+        filename=os.path.join(log_dir, 'bot.log'),
+        maxBytes=10 * 1024 * 1024,  # 10MB
+        backupCount=5,
+        encoding='utf-8'
+    )
+    file_handler.setLevel(logging.INFO)
+    file_handler.setFormatter(formatter)
+
+    # Лог ошибок в отдельный файл с ротацией по дням
+    error_handler = TimedRotatingFileHandler(
+        filename=os.path.join(log_dir, 'errors.log'),
+        when='midnight',
+        interval=1,
+        backupCount=30,  # Храним 30 дней
+        encoding='utf-8'
+    )
+    error_handler.setLevel(logging.ERROR)
+    error_handler.setFormatter(formatter)
+
+    # Детальный лог для отладки (если нужно)
+    debug_handler = RotatingFileHandler(
+        filename=os.path.join(log_dir, 'debug.log'),
+        maxBytes=5 * 1024 * 1024,  # 5MB
+        backupCount=3,
+        encoding='utf-8'
+    )
+    debug_handler.setLevel(logging.DEBUG)
+    debug_handler.setFormatter(formatter)
+
+    # === КОНСОЛЬНЫЕ ОБРАБОТЧИКИ ===
+
+    # Цветной вывод в консоль
+    class ColorFormatter(logging.Formatter):
+        """Кастомный форматтер с цветами для консоли"""
+        COLORS = {
+            'DEBUG': '\033[36m',  # Cyan
+            'INFO': '\033[32m',  # Green
+            'WARNING': '\033[33m',  # Yellow
+            'ERROR': '\033[31m',  # Red
+            'CRITICAL': '\033[41m'  # Red background
+        }
+        RESET = '\033[0m'
+
+        def format(self, record):
+            log_message = super().format(record)
+            color = self.COLORS.get(record.levelname, '')
+            return f"{color}{log_message}{self.RESET}"
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(logging.INFO)
+    console_formatter = ColorFormatter(
+        '%(asctime)s | %(levelname)-8s | %(name)-25s | %(message)s',
+        datefmt='%H:%M:%S'
+    )
+    console_handler.setFormatter(console_formatter)
+
+    # === НАСТРОЙКА ОБРАБОТЧИКОВ ===
+
+    # Добавляем обработчики к корневому логгеру
+    logger.addHandler(file_handler)
+    logger.addHandler(error_handler)
+    logger.addHandler(console_handler)
+
+    # Добавляем debug handler только если включен DEBUG режим
+    if os.getenv('DEBUG', 'False').lower() == 'true':
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(debug_handler)
+
+    # Настраиваем логирование для сторонних библиотек
+    third_party_loggers = [
+        'apscheduler',
+        'sqlalchemy',
+        'aiogram',
+        'flask'
+    ]
+
+    for lib_name in third_party_loggers:
+        lib_logger = logging.getLogger(lib_name)
+        lib_logger.setLevel(logging.WARNING)  # Только предупреждения и ошибки
+        lib_logger.propagate = True
+
+    # SQLAlchemy - можно настроить отдельно для отладки запросов
+    if os.getenv('SQL_DEBUG', 'False').lower() == 'true':
+        logging.getLogger('sqlalchemy.engine').setLevel(logging.INFO)
+
+    # Логируем старт системы логирования
+    logger.info("=" * 60)
+    logger.info(f"🚀 Система логирования инициализирована")
+    logger.info(f"📁 Логи сохраняются в: {os.path.abspath(log_dir)}")
+    logger.info(f"🔧 Уровень логирования: {logging.getLevelName(logger.getEffectiveLevel())}")
+    logger.info("=" * 60)
+
+
+def get_logger(name: str) -> logging.Logger:
+    """
+    Утилита для получения именованного логгера
+    Использование: logger = get_logger(__name__)
+    """
+    return logging.getLogger(name)
+
+
+class DatabaseQueryFilter(logging.Filter):
+    """Фильтр для логирования SQL запросов"""
+
+    def filter(self, record):
+        # Игнорируем слишком частые или неинформативные SQL логи
+        if hasattr(record, 'msg') and isinstance(record.msg, str):
+            if 'SELECT 1' in record.msg or 'COMMIT' in record.msg:
+                return False
+        return True
+
+
+# Автоматическая настройка при импорте
+if __name__ != "__main__":
+    setup_logging()
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+#run.py
+import sys
+import os
+import asyncio
+import threading
+import signal
+import logging
+from dotenv import load_dotenv
+
+# Настройка путей и окружения
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+load_dotenv()
+
+# Инициализация логирования
+from logging_config import setup_logging
+
+setup_logging()
+logger = logging.getLogger(__name__)
+
+# Инициализация БД
+from database.db_session import init_db
+
+init_db()
+
+
+def run_web():
+    """Запуск веб-приложения"""
+    from web.app import app
+    logger.info("🚀 Веб-панель доступна по адресу: http://localhost:5000")
+    app.run(host='0.0.0.0', port=5000)
+
+
+def run_bot():
+    """Запуск телеграм бота"""
+    from bot.main import main_bot
+    logger.info("🤖 Телеграм бот запущен")
+    asyncio.run(main_bot())
+
+
+def signal_handler(signum, frame):
+    """Обработчик сигналов остановки"""
+    logger.info(f"⚠️ Получен сигнал {signum}, остановка...")
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    logger.info("🎯 Система бронирования смен запускается...")
+
+    # Регистрируем обработчики сигналов
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+
+    # Запуск веб-панели в отдельном потоке
+    web_thread = threading.Thread(target=run_web, daemon=True)
+    web_thread.start()
+
+    # Запуск бота в основном потоке
+    try:
+        run_bot()
+    except KeyboardInterrupt:
+        logger.info("🛑 Приложение остановлено")
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+#seed.py
+from database.db_session import SessionLocal, init_db
+from database.models import User, Shift, Booking
+from datetime import datetime, timedelta
+import random
+
+def seed_database():
+    """Генерирует тестовые данные для БД"""
+    init_db()
+    session = SessionLocal()
+    
+    try:
+        # Создаем тестовых пользователей
+        users = []
+        for i in range(1, 51):
+            user = User(
+                telegram_id=1000000 + i,
+                full_name=f"Тестовый Пользователь {i}",
+                created_at=datetime.utcnow() - timedelta(days=random.randint(0, 30))
+            )
+            session.add(user)
+            users.append(user)
+        
+        session.commit()
+        
+        # Создаем тестовые смены на 28 дней вперед
+        shifts = []
+        today = datetime.now()
+        
+        for i in range(28):
+            date = today + timedelta(days=i)
+            date_str = date.strftime('%Y-%m-%d')
+            
+            # Дневная смена
+            day_shift = Shift(
+                date=date_str,
+                shift_type='day',
+                max_slots=10,
+                available_slots=random.randint(0, 10),
+                workshop=f"Цех {random.randint(1, 5)}",
+                supervisor=f"Руководитель {random.randint(1, 3)}",
+                created_at=datetime.utcnow()
+            )
+            session.add(day_shift)
+            shifts.append(day_shift)
+            
+            # Ночная смена
+            night_shift = Shift(
+                date=date_str,
+                shift_type='night',
+                max_slots=8,
+                available_slots=random.randint(0, 8),
+                workshop=f"Цех {random.randint(1, 5)}",
+                supervisor=f"Руководитель {random.randint(1, 3)}",
+                created_at=datetime.utcnow()
+            )
+            session.add(night_shift)
+            shifts.append(night_shift)
+        
+        session.commit()
+        
+        # Создаем тестовые брони
+        for shift in shifts:
+            # Создаем случайное количество броней (от 0 до max_slots)
+            num_bookings = shift.max_slots - shift.available_slots
+            
+            # Выбираем случайных пользователей
+            selected_users = random.sample(users, min(num_bookings, len(users)))
+            
+            for user in selected_users:
+                booking = Booking(
+                    user_id=user.id,
+                    shift_id=shift.id,
+                    full_name=f"{user.full_name} ФИО",
+                    status=random.choice(['active', 'completed']),
+                    booking_time=datetime.utcnow() - timedelta(days=random.randint(0, 7))
+                )
+                session.add(booking)
+        
+        session.commit()
+        print("Тестовые данные успешно добавлены в БД")
+    
+    finally:
+        session.close()
+
+if __name__ == "__main__":
+    seed_database()
+
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+<!--base.html-->
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <title>{% block title %}Админ-панель{% endblock %}</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+</head>
+<body>
+    <nav class="navbar navbar-expand-lg navbar-dark bg-dark">
+        <div class="container">
+            <a class="navbar-brand" href="{{ url_for('index') }}">Админ-панель</a>
+            <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
+                <span class="navbar-toggler-icon"></span>
+            </button>
+            <div class="collapse navbar-collapse" id="navbarNav">
+                <ul class="navbar-nav">
+                    {% if session.get('admin_authenticated') %}
+                    <li class="nav-item"><a class="nav-link" href="{{ url_for('shifts') }}">Смены</a></li>
+                    <li class="nav-item"><a class="nav-link" href="{{ url_for('export_csv') }}">Экспорт CSV</a></li>
+                    <li class="nav-item"><a class="nav-link" href="{{ url_for('daily_summary') }}">Ежедневная сводка</a></li>
+                    <li class="nav-item"><a class="nav-link" href="{{ url_for('logout') }}">Выйти</a></li>
+                    {% else %}
+                    <li class="nav-item"><a class="nav-link" href="{{ url_for('login') }}">Вход для администратора</a></li>
+                    {% endif %}
+                </ul>
+            </div>
+        </div>
+    </nav>
+
+    <div class="container mt-4">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for category, message in messages %}
+                    <div class="alert alert-{{ 'danger' if category == 'error' else 'success' }} alert-dismissible fade show" role="alert">
+                        {{ message }}
+                        <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+                    </div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+
+        {% block content %}{% endblock %}
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
+</body>
+</html>
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+<!--export.html-->
+{% extends "base.html" %}
+
+{% block title %}Экспорт CSV{% endblock %}
+
+{% block content %}
+<h1>Экспорт всех броней в CSV</h1>
+<p>Нажмите кнопку ниже, чтобы скачать файл.</p>
+<a href="{{ url_for('export_csv') }}" class="btn btn-success">📥 Скачать CSV</a>
+<a href="{{ url_for('index') }}" class="btn btn-secondary">Назад</a>
+{% endblock %}
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+<!--index.html-->
+{% extends "base.html" %}
+
+{% block title %}Главная{% endblock %}
+
+{% block content %}
+<div class="row">
+    <div class="col-md-12">
+        <h1>Админ-панель</h1>
+        <p>Выберите действие:</p>
+        <div class="list-group">
+            <a href="{{ url_for('shifts') }}" class="list-group-item list-group-item-action">📋 Управление сменами</a>
+            <a href="{{ url_for('export_csv') }}" class="list-group-item list-group-item-action">📤 Экспорт CSV</a>
+            <a href="{{ url_for('daily_summary') }}" class="list-group-item list-group-item-action">📊 Ежедневная сводка</a>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+<!--login.html-->
+{% extends "base.html" %}
+
+{% block title %}Вход в админ-панель{% endblock %}
+
+{% block content %}
+<div class="container mt-5">
+    <div class="row justify-content-center">
+        <div class="col-md-6">
+            <div class="card">
+                <div class="card-header">
+                    <h4 class="card-title mb-0">🔑 Вход в админ-панель</h4>
+                </div>
+                <div class="card-body">
+                    <p class="text-muted">Введите ваш Telegram ID для доступа к админ-панели:</p>
+                    
+                    <form method="POST" action="{{ url_for('login') }}">
+                        <div class="mb-3">
+                            <label for="admin_id" class="form-label">Telegram ID</label>
+                            <input type="text" 
+                                   class="form-control" 
+                                   id="admin_id" 
+                                   name="admin_id" 
+                                   placeholder="Введите ваш Telegram ID" 
+                                   required
+                                   autocomplete="off">
+                            <div class="form-text">
+                                Ваш Telegram ID можно получить через бота командой /id
+                            </div>
+                        </div>
+                        <input type="hidden" name="next" value="{{ next_url }}">
+                        <button type="submit" class="btn btn-primary w-100">Войти</button>
+                    </form>
+                    
+                    <div class="mt-3 text-center">
+                        <a href="{{ url_for('index') }}" class="btn btn-secondary">На главную</a>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+<!--shift_form.html-->
+{% extends "base.html" %}
+
+{% block title %}{{ title }}{% endblock %}
+
+{% block content %}
+<h1>{{ title }}</h1>
+
+<form method="POST">
+    {% if shift %}
+        <input type="hidden" name="id" value="{{ shift.id }}">
+    {% endif %}
+
+    <div class="mb-3">
+        <label for="date" class="form-label">Дата</label>
+        <input type="date" class="form-control" id="date" name="date" required 
+               value="{% if shift %}{{ shift.date }}{% endif %}">
+    </div>
+
+    <div class="mb-3">
+        <label for="shift_type" class="form-label">Тип смены</label>
+        <select class="form-select" id="shift_type" name="shift_type" required>
+            <option value="">Выберите тип</option>
+            <option value="day" {% if shift and shift.shift_type == 'day' %}selected{% endif %}>День</option>
+            <option value="night" {% if shift and shift.shift_type == 'night' %}selected{% endif %}>Ночь</option>
+        </select>
+    </div>
+
+    <div class="mb-3">
+        <label for="max_slots" class="form-label">Макс. мест</label>
+        <input type="number" class="form-control" id="max_slots" name="max_slots" required 
+               value="{% if shift %}{{ shift.max_slots }}{% endif %}">
+    </div>
+
+    <div class="mb-3">
+        <label for="workshop" class="form-label">Цех</label>
+        <input type="text" class="form-control" id="workshop" name="workshop" required 
+               value="{% if shift %}{{ shift.workshop }}{% endif %}">
+    </div>
+
+    <div class="mb-3">
+        <label for="supervisor" class="form-label">Руководитель</label>
+        <input type="text" class="form-control" id="supervisor" name="supervisor" required 
+               value="{% if shift %}{{ shift.supervisor }}{% endif %}">
+    </div>
+
+    <button type="submit" class="btn btn-primary">Сохранить</button>
+    <a href="{{ url_for('shifts') }}" class="btn btn-secondary">Назад</a>
+</form>
+{% endblock %}
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+<!--shifts.html-->
+{% extends "base.html" %}
+
+{% block title %}Список смен{% endblock %}
+
+{% block content %}
+<h1>Список смен</h1>
+<div class="mb-3">
+    <a href="{{ url_for('new_shift') }}" class="btn btn-primary me-2">➕ Добавить смену</a>
+    <a href="{{ url_for('bulk_create_shifts') }}" class="btn btn-success">📅 Массовое создание</a>
+</div>
+
+<table class="table table-striped">
+    <thead>
+        <tr>
+            <th>Дата</th>
+            <th>Тип</th>
+            <th>Цех</th>
+            <th>Руководитель</th>
+            <th>Места</th>
+            <th>Действия</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for shift in shifts %}
+        <tr>
+            <td>{{ shift.date }}</td>
+            <td>{{ 'День' if shift.shift_type == 'day' else 'Ночь' }}</td>
+            <td>{{ shift.workshop }}</td>
+            <td>{{ shift.supervisor }}</td>
+            <td>{{ shift.available_slots }}/{{ shift.max_slots }}</td>
+            <td>
+                <a href="{{ url_for('edit_shift', shift_id=shift.id) }}" class="btn btn-sm btn-outline-secondary">✏️ Редактировать</a>
+                <a href="{{ url_for('upload_files', shift_id=shift.id) }}" class="btn btn-sm btn-outline-info">📁 Загрузить файлы</a>
+                <a href="{{ url_for('delete_shift', shift_id=shift.id) }}" class="btn btn-sm btn-outline-danger" onclick="return confirm('Удалить смену?')">🗑️ Удалить</a>
+            </td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+{% endblock %}
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+<!--summary.html-->
+{% extends "base.html" %}
+
+{% block title %}Ежедневная сводка{% endblock %}
+
+{% block content %}
+<h1>Ежедневная сводка</h1>
+<pre>{{ summary }}</pre>
+<a href="{{ url_for('index') }}" class="btn btn-secondary">Назад</a>
+{% endblock %}
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+<!--upload.html-->
+{% extends "base.html" %}
+
+{% block title %}Загрузка файлов для смены{% endblock %}
+
+{% block content %}
+<h1>Загрузка файлов для смены</h1>
+<p><strong>Дата:</strong> {{ shift.date }}<br>
+<strong>Тип:</strong> {{ 'День' if shift.shift_type == 'day' else 'Ночь' }}<br>
+<strong>Цех:</strong> {{ shift.workshop }}<br>
+<strong>Руководитель:</strong> {{ shift.supervisor }}</p>
+
+<form method="POST" enctype="multipart/form-data">
+    <div class="mb-3">
+        <label for="file" class="form-label">Выберите файл (PDF или MP4)</label>
+        <input type="file" class="form-control" id="file" name="file" required>
+    </div>
+    <button type="submit" class="btn btn-primary">Загрузить</button>
+    <a href="{{ url_for('shifts') }}" class="btn btn-secondary">Назад</a>
+</form>
+{% endblock %}
+
+
+---------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+<!--bulk_create.html-->
+{% extends "base.html" %}
+
+{% block title %}Массовое создание смен{% endblock %}
+
+{% block content %}
+<h1>Массовое создание смен</h1>
+
+<div class="row">
+    <div class="col-md-6">
+        <div class="card">
+            <div class="card-header">
+                <h5>Создать по диапазону дат</h5>
+            </div>
+            <div class="card-body">
+                <form method="POST" action="{{ url_for('bulk_create_shifts') }}">
+                    <div class="mb-3">
+                        <label class="form-label">Дата начала</label>
+                        <input type="date" class="form-control" name="start_date" required>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">Дата окончания</label>
+                        <input type="date" class="form-control" name="end_date" required>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">Типы смен</label>
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" name="shift_types" value="day" checked>
+                            <label class="form-check-label">Дневные смены</label>
+                        </div>
+                        <div class="form-check">
+                            <input class="form-check-input" type="checkbox" name="shift_types" value="night" checked>
+                            <label class="form-check-label">Ночные смены</label>
+                        </div>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">Количество мест</label>
+                        <input type="number" class="form-control" name="max_slots" value="10" required>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">Цех</label>
+                        <input type="text" class="form-control" name="workshop" required>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label">Руководитель</label>
+                        <input type="text" class="form-control" name="supervisor" required>
+                    </div>
+                    <button type="submit" class="btn btn-primary">Создать смены</button>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-md-6">
+        <div class="card">
+            <div class="card-header">
+                <h5>Импорт из CSV</h5>
+            </div>
+            <div class="card-body">
+                <form method="POST" action="{{ url_for('import_shifts_csv') }}" enctype="multipart/form-data">
+                    <div class="mb-3">
+                        <label class="form-label">CSV файл</label>
+                        <input type="file" class="form-control" name="csv_file" accept=".csv" required>
+                        <div class="form-text">
+                            Формат CSV: date;shift_type;max_slots;workshop;supervisor<br>
+                            Пример: 2025-10-01;day;10;Цех 1;Иванов А.А.
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary">Импортировать</button>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="mt-4">
+    <a href="{{ url_for('shifts') }}" class="btn btn-secondary">← Назад к списку смен</a>
+</div>
+{% endblock %}
